@@ -177,8 +177,35 @@ def set_bale_webhook(public_url: str) -> None:
 
 
 # ==========================================
-# قالب‌های گزارش
+# قالب‌های گزارش و سیگنال
 # ==========================================
+def format_open_signal_message(signal: Dict[str, Any]) -> str:
+    side = signal.get("side", "")
+    side_fa = "لانگ (LONG)" if side == "LONG" else "شورت (SHORT)"
+    side_icon = "🟢" if side == "LONG" else "🔴"
+    entry = float(signal.get("entry", 0.0))
+    margin = float(signal.get("margin", 0.0))
+    tp1 = float(signal.get("tp1", 0.0))
+    tp2 = float(signal.get("tp2", 0.0))
+    tp3 = float(signal.get("tp3", 0.0))
+    sl = float(signal.get("sl", 0.0))
+    adx = signal.get("adx", "-")
+
+    return (
+        "🚀 <b>سیگنال جدید باز شد</b>\n"
+        "────────────────────\n"
+        f"📌 <b>نماد:</b> {signal.get('symbol')}\n"
+        f"{side_icon} <b>جهت:</b> {side_fa}\n"
+        f"📊 <b>ADX:</b> {adx} | <b>اهرم:</b> {LEVERAGE}x\n"
+        f"💰 <b>مارجین:</b> {margin:.2f} $\n"
+        f"🎯 <b>قیمت ورود:</b> {entry:.6g}\n"
+        f"✅ <b>TP1:</b> {tp1:.6g}\n"
+        f"✅ <b>TP2:</b> {tp2:.6g}\n"
+        f"✅ <b>TP3:</b> {tp3:.6g}\n"
+        f"🛑 <b>حدضرر (SL):</b> {sl:.6g}"
+    )
+
+
 def build_report_text() -> str:
     with STATE_LOCK:
         total = len(TRADE_HISTORY)
@@ -232,7 +259,7 @@ def build_positions_text() -> str:
             )
             lines.append(
                 f"{side_icon} <b>{p.get('symbol')}</b> (ADX {p.get('adx')})\n"
-                f"  ورود: {p.get('entry')} | مارجین: {float(p.get('margin', 0)):.2f}$ | TP: {tp_marks}"
+                f"  ورود: {float(p.get('entry', 0)):.6g} | مارجین: {float(p.get('margin', 0)):.2f}$ | TP: {tp_marks}"
             )
         return "\n".join(lines)
 
@@ -334,7 +361,7 @@ def evaluate_positions_and_scan() -> None:
     global PAPER_BALANCE, SCAN_CYCLES
 
     closed_notices: List[str] = []
-    opened_notices: List[str] = []
+    opened_signals: List[Dict[str, Any]] = []
     failed_count = 0
     first_fetch_err: Optional[str] = None
 
@@ -414,9 +441,7 @@ def evaluate_positions_and_scan() -> None:
                         if len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS:
                             ACTIVE_POSITIONS.append(signal)
                             save_database_unlocked()
-                    opened_notices.append(
-                        f"🚀 باز شد: <b>{symbol}</b> ({signal['side']}) | ADX {signal['adx']} | مارجین {margin_to_use:.2f}$"
-                    )
+                    opened_signals.append(dict(signal))
                     break
 
         with STATE_LOCK:
@@ -426,9 +451,12 @@ def evaluate_positions_and_scan() -> None:
             LAST_FETCH_ERROR = first_fetch_err
             LAST_ERROR = None
 
-        if admin_id and (closed_notices or opened_notices):
-            summary = "\n".join(closed_notices + opened_notices)
-            send_bale_message(admin_id, f"🔔 <b>به‌روزرسانی معاملات</b>\n{summary}")
+        if admin_id:
+            if closed_notices:
+                summary = "\n".join(closed_notices)
+                send_bale_message(admin_id, f"🔔 <b>به‌روزرسانی معاملات</b>\n{summary}")
+            for sig in opened_signals:
+                send_bale_message(admin_id, format_open_signal_message(sig))
     except Exception as exc:
         with STATE_LOCK:
             LAST_ERROR = str(exc)
