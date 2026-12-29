@@ -28,7 +28,7 @@ SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "60"))
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 LEVERAGE = int(os.getenv("LEVERAGE", "10"))
 ADX_THRESHOLD = float(os.getenv("ADX_THRESHOLD", "25.0"))
-RESET_ON_BOOT = os.getenv("RESET_ON_BOOT", "true").strip().lower() in ("1", "true", "yes")
+RESET_ON_BOOT = os.getenv("RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
 ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
 
 SYMBOLS = [
@@ -125,23 +125,26 @@ def load_database() -> None:
 
 
 # ==========================================
-# کیبورد شیشه‌ای و توابع ارتباط با بله
+# منوی ثابت پایین صفحه و توابع ارتباط با بله
 # ==========================================
-def get_main_inline_keyboard() -> Dict[str, Any]:
+def get_bottom_reply_keyboard() -> Dict[str, Any]:
     return {
-        "inline_keyboard": [
+        "keyboard": [
             [
-                {"text": "📊 گزارش جامع", "callback_data": "cmd_report"},
-                {"text": "📂 پوزیشن‌ها", "callback_data": "cmd_positions"},
+                {"text": "📊 گزارش جامع"},
+                {"text": "📂 پوزیشن‌ها"},
             ],
             [
-                {"text": "📈 وین‌ریت", "callback_data": "cmd_winrate"},
-                {"text": "🔄 تازه‌سازی", "callback_data": "cmd_refresh"},
+                {"text": "📈 وین‌ریت"},
+                {"text": "🔄 تازه‌سازی"},
             ],
             [
-                {"text": "♻️ ریست کامل", "callback_data": "cmd_reset"},
+                {"text": "♻️ ریست کامل"},
             ],
-        ]
+        ],
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "is_persistent": True,
     }
 
 
@@ -162,7 +165,7 @@ def send_bale_message(
     chat_id: int,
     text: str,
     reply_markup: Optional[Dict[str, Any]] = None,
-    keep_buttons: bool = True,
+    keep_menu: bool = True,
 ) -> None:
     if not BALE_BOT_TOKEN or not chat_id:
         logger.warning("BALE_BOT_TOKEN یا chat_id تنظیم نشده است.")
@@ -173,8 +176,8 @@ def send_bale_message(
     }
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
-    elif keep_buttons:
-        payload["reply_markup"] = get_main_inline_keyboard()
+    elif keep_menu:
+        payload["reply_markup"] = get_bottom_reply_keyboard()
     try:
         resp = requests.post(f"{BASE_URL}/sendMessage", json=payload, timeout=15)
         if not resp.ok:
@@ -216,7 +219,7 @@ def build_report_text() -> str:
 
     sign = "+" if net_pnl >= 0 else ""
     return (
-        "📊 گزارش جامع حساب دمو (ADX Filter + Real WinRate):\n"
+        "📊 گزارش جامع حساب دمو (ADX Filter + Real WinRate)\n"
         "──────────────────────\n"
         f"💳 موجودی کل حساب: {balance:.2f} $\n"
         f"🎯 کل معاملات بسته شده: {total}\n"
@@ -225,9 +228,9 @@ def build_report_text() -> str:
         f"💰 سود/زیان خالص کل: {sign}{net_pnl:.2f} $\n"
         f"📂 پوزیشن‌های باز فعلی: {active_count}\n\n"
         "📌 آمار تفکیکی اهداف:\n"
-        f"• تعداد برخورد به TP1: `{tp1_hits}` بار\n"
-        f"• تعداد برخورد به TP2: `{tp2_hits}` بار\n"
-        f"• تعداد برخورد به TP3: `{tp3_hits}` بار\n"
+        f"• تعداد برخورد به TP1: {tp1_hits} بار\n"
+        f"• تعداد برخورد به TP2: {tp2_hits} بار\n"
+        f"• تعداد برخورد به TP3: {tp3_hits} بار\n"
         "──────────────────────"
     )
 
@@ -259,10 +262,6 @@ def fetch_ticker_price(symbol: str) -> Optional[float]:
 
 
 def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
-    """
-    دریافت کندل‌های 1h برای محاسبه ساده ADX و جهت روند.
-    در صورت عدم دسترسی به API، None برمی‌گرداند.
-    """
     try:
         url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1h&limit=40"
         resp = requests.get(url, timeout=10)
@@ -326,12 +325,11 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 def evaluate_positions_and_scan() -> None:
-    global LAST_SCAN_AT, LAST_ERROR
+    global LAST_SCAN_AT, LAST_ERROR, PAPER_BALANCE
     try:
         with STATE_LOCK:
             positions_copy = list(ACTIVE_POSITIONS)
 
-        # 1. بررسی پوزیشن‌های باز
         for pos in positions_copy:
             price = fetch_ticker_price(pos["symbol"])
             if price is None:
@@ -364,7 +362,6 @@ def evaluate_positions_and_scan() -> None:
             if hit_sl or hit_tp3:
                 pnl_usd = max(-margin, margin * pnl_pct)
                 with STATE_LOCK:
-                    global PAPER_BALANCE
                     PAPER_BALANCE = max(0.0, PAPER_BALANCE + pnl_usd)
                     ACTIVE_POSITIONS[:] = [p for p in ACTIVE_POSITIONS if p is not pos]
                     TRADE_HISTORY.append({
@@ -380,7 +377,6 @@ def evaluate_positions_and_scan() -> None:
                     })
                     save_database()
 
-        # 2. اسکن برای ورود جدید
         with STATE_LOCK:
             can_open = len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS and PAPER_BALANCE >= 10.0
             existing_symbols = {p["symbol"] for p in ACTIVE_POSITIONS}
@@ -418,6 +414,28 @@ def background_scanner_loop() -> None:
 # ==========================================
 # پردازش آپدیت‌های بله (بدون نیاز به /start)
 # ==========================================
+def execute_command(chat_id: int, command_key: str) -> None:
+    if command_key == "report":
+        send_bale_message(chat_id, build_report_text())
+    elif command_key == "positions":
+        send_bale_message(chat_id, build_positions_text())
+    elif command_key == "winrate":
+        with STATE_LOCK:
+            total = len(TRADE_HISTORY)
+            wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
+            wr = (wins / total * 100.0) if total > 0 else 0.0
+        send_bale_message(chat_id, f"📈 وین‌ریت فعلی: {wr:.1f}% ({wins}/{total})")
+    elif command_key == "refresh":
+        evaluate_positions_and_scan()
+        send_bale_message(chat_id, build_report_text())
+    elif command_key == "reset":
+        reset_all_data(preserve_admin=True)
+        send_bale_message(
+            chat_id,
+            f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
+        )
+
+
 def handle_bale_update(update: Dict[str, Any]) -> None:
     global ADMIN_CHAT_ID
 
@@ -434,30 +452,17 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
             ADMIN_CHAT_ID = chat_id
             save_database()
 
-        if data == "cmd_report":
-            answer_callback_query(cq_id, "در حال ارسال گزارش...")
-            send_bale_message(chat_id, build_report_text())
-        elif data == "cmd_positions":
-            answer_callback_query(cq_id)
-            send_bale_message(chat_id, build_positions_text())
-        elif data == "cmd_winrate":
-            with STATE_LOCK:
-                total = len(TRADE_HISTORY)
-                wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
-                wr = (wins / total * 100.0) if total > 0 else 0.0
-            answer_callback_query(cq_id)
-            send_bale_message(chat_id, f"📈 وین‌ریت فعلی: {wr:.1f}% ({wins}/{total})")
-        elif data == "cmd_refresh":
-            evaluate_positions_and_scan()
-            answer_callback_query(cq_id, "بروز شد")
-            send_bale_message(chat_id, build_report_text())
-        elif data == "cmd_reset":
-            reset_all_data(preserve_admin=True)
-            answer_callback_query(cq_id, "آمار صفر شد")
-            send_bale_message(
-                chat_id,
-                f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
-            )
+        mapping = {
+            "cmd_report": ("report", "در حال ارسال گزارش..."),
+            "cmd_positions": ("positions", None),
+            "cmd_winrate": ("winrate", None),
+            "cmd_refresh": ("refresh", "بروز شد"),
+            "cmd_reset": ("reset", "آمار صفر شد"),
+        }
+        if data in mapping:
+            cmd_key, ack_text = mapping[data]
+            answer_callback_query(cq_id, ack_text)
+            execute_command(chat_id, cmd_key)
         return
 
     msg = update.get("message") or update.get("edited_message")
@@ -474,20 +479,18 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
             save_database()
 
     cmd = text.lower()
-    if cmd in ("/start", "شروع", "منو"):
-        send_bale_message(chat_id, build_report_text())
-    elif cmd in ("/report", "/stats", "گزارش", "آمار"):
-        send_bale_message(chat_id, build_report_text())
-    elif cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
-        send_bale_message(chat_id, build_positions_text())
-    elif cmd in ("/reset", "ریست", "صفر"):
-        reset_all_data(preserve_admin=True)
-        send_bale_message(
-            chat_id,
-            f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
-        )
+    if text == "📊 گزارش جامع" or cmd in ("/start", "/report", "/stats", "گزارش", "آمار", "شروع", "منو"):
+        execute_command(chat_id, "report")
+    elif text == "📂 پوزیشن‌ها" or cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
+        execute_command(chat_id, "positions")
+    elif text == "📈 وین‌ریت" or cmd in ("/winrate", "وین‌ریت"):
+        execute_command(chat_id, "winrate")
+    elif text == "🔄 تازه‌سازی" or cmd in ("/refresh", "تازه‌سازی"):
+        execute_command(chat_id, "refresh")
+    elif text == "♻️ ریست کامل" or cmd in ("/reset", "ریست", "صفر"):
+        execute_command(chat_id, "reset")
     else:
-        send_bale_message(chat_id, "از کلیدهای شیشه‌ای زیر استفاده کنید:")
+        send_bale_message(chat_id, "از منوی پایین صفحه استفاده کنید:")
 
 
 # ==========================================
@@ -526,7 +529,6 @@ def admin_reset():
     return jsonify({"ok": True, "balance": PAPER_BALANCE})
 
 
-# راه‌اندازی اولیه
 load_database()
 PUBLIC_RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
 if PUBLIC_RENDER_URL:
