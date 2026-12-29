@@ -16,7 +16,7 @@ logging.basicConfig(
 logger = logging.getLogger("crypto-bot")
 
 # ==========================================
-# پیکربندی محیطی (Environment Variables)
+# پیکربندی محیطی
 # ==========================================
 BALE_BOT_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
 BALE_API_BASE = os.getenv("BALE_API_BASE", "https://tapi.bale.ai").rstrip("/")
@@ -39,7 +39,7 @@ SYMBOLS = [
 ]
 
 # ==========================================
-# وضعیت در حافظه (State)
+# وضعیت در حافظه
 # ==========================================
 STATE_LOCK = threading.Lock()
 ADMIN_CHAT_ID: Optional[int] = int(ADMIN_CHAT_ID_ENV) if ADMIN_CHAT_ID_ENV.isdigit() else None
@@ -48,10 +48,17 @@ ACTIVE_POSITIONS: List[Dict[str, Any]] = []
 TRADE_HISTORY: List[Dict[str, Any]] = []
 LAST_SCAN_AT: Optional[str] = None
 LAST_ERROR: Optional[str] = None
+SCAN_CYCLES: int = 0
 
 
 def utc_now_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def progress_bar(percent: float, length: int = 10) -> str:
+    clamped = max(0.0, min(100.0, percent))
+    filled = round((clamped / 100.0) * length)
+    return "▓" * filled + "░" * (length - filled)
 
 
 def build_empty_db(admin_chat_id: Optional[int] = None) -> Dict[str, Any]:
@@ -64,7 +71,7 @@ def build_empty_db(admin_chat_id: Optional[int] = None) -> Dict[str, Any]:
     }
 
 
-def save_database() -> None:
+def save_database_unlocked() -> None:
     payload = {
         "paper_balance": PAPER_BALANCE,
         "admin_chat_id": ADMIN_CHAT_ID,
@@ -82,7 +89,7 @@ def save_database() -> None:
 
 
 def reset_all_data(preserve_admin: bool = True) -> None:
-    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, LAST_ERROR
+    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, LAST_ERROR, SCAN_CYCLES
     with STATE_LOCK:
         if not preserve_admin:
             ADMIN_CHAT_ID = None
@@ -90,22 +97,14 @@ def reset_all_data(preserve_admin: bool = True) -> None:
         ACTIVE_POSITIONS = []
         TRADE_HISTORY = []
         LAST_ERROR = None
-        empty_payload = build_empty_db(ADMIN_CHAT_ID)
-        try:
-            with open(DB_FILE, "w", encoding="utf-8") as f:
-                json.dump(empty_payload, f, ensure_ascii=False, indent=2)
-        except Exception as exc:
-            logger.error("خطا در ریست فایل دیتابیس: %s", exc)
-    logger.info("تمام آمار و پوزیشن‌ها صفر و ریست شدند. موجودی: %.2f $", INITIAL_BALANCE)
+        SCAN_CYCLES = 0
+        save_database_unlocked()
+    logger.info("ریست کامل انجام شد. موجودی اولیه: %.2f $", INITIAL_BALANCE)
 
 
 def load_database() -> None:
     global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID
-    if RESET_ON_BOOT:
-        reset_all_data(preserve_admin=True)
-        return
-
-    if not os.path.exists(DB_FILE):
+    if RESET_ON_BOOT or not os.path.exists(DB_FILE):
         reset_all_data(preserve_admin=True)
         return
 
@@ -120,12 +119,12 @@ def load_database() -> None:
             if ADMIN_CHAT_ID is None and saved_admin is not None:
                 ADMIN_CHAT_ID = int(saved_admin)
     except Exception as exc:
-        logger.warning("فایل دیتابیس خراب یا ناقص بود، ریست انجام شد: %s", exc)
+        logger.warning("فایل دیتابیس نامعتبر بود، ریست شد: %s", exc)
         reset_all_data(preserve_admin=True)
 
 
 # ==========================================
-# منوی ثابت پایین صفحه و توابع ارتباط با بله
+# منوی ثابت پایین صفحه و ارتباط با بله
 # ==========================================
 def get_bottom_reply_keyboard() -> Dict[str, Any]:
     return {
@@ -136,9 +135,10 @@ def get_bottom_reply_keyboard() -> Dict[str, Any]:
             ],
             [
                 {"text": "📈 وین‌ریت"},
-                {"text": "🔄 تازه‌سازی"},
+                {"text": "🔄 اسکن فوری"},
             ],
             [
+                {"text": "⚙️ وضعیت ربات"},
                 {"text": "♻️ ریست کامل"},
             ],
         ],
@@ -168,12 +168,8 @@ def send_bale_message(
     keep_menu: bool = True,
 ) -> None:
     if not BALE_BOT_TOKEN or not chat_id:
-        logger.warning("BALE_BOT_TOKEN یا chat_id تنظیم نشده است.")
         return
-    payload: Dict[str, Any] = {
-        "chat_id": chat_id,
-        "text": text,
-    }
+    payload: Dict[str, Any] = {"chat_id": chat_id, "text": text}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     elif keep_menu:
@@ -191,18 +187,14 @@ def set_bale_webhook(public_url: str) -> None:
         return
     webhook_url = f"{public_url.rstrip('/')}/webhook"
     try:
-        resp = requests.post(
-            f"{BASE_URL}/setWebhook",
-            json={"url": webhook_url},
-            timeout=15,
-        )
-        logger.info("تنظیم وب‌هوک بله به %s -> %s", webhook_url, resp.text)
+        resp = requests.post(f"{BASE_URL}/setWebhook", json={"url": webhook_url}, timeout=15)
+        logger.info("تنظیم وب‌هوک بله -> %s", resp.text)
     except Exception as exc:
         logger.error("خطا در تنظیم وب‌هوک: %s", exc)
 
 
 # ==========================================
-# گزارش‌ها و محاسبات
+# قالب‌های گزارش زیبا و خوانا
 # ==========================================
 def build_report_text() -> str:
     with STATE_LOCK:
@@ -211,40 +203,71 @@ def build_report_text() -> str:
         losses = total - wins
         winrate = (wins / total * 100.0) if total > 0 else 0.0
         net_pnl = PAPER_BALANCE - INITIAL_BALANCE
+        roi_pct = (net_pnl / INITIAL_BALANCE * 100.0) if INITIAL_BALANCE > 0 else 0.0
         tp1_hits = sum(1 for t in TRADE_HISTORY if t.get("tp1_hit"))
         tp2_hits = sum(1 for t in TRADE_HISTORY if t.get("tp2_hit"))
         tp3_hits = sum(1 for t in TRADE_HISTORY if t.get("tp3_hit"))
         balance = PAPER_BALANCE
         active_count = len(ACTIVE_POSITIONS)
+        milestone_pct = (total / 100.0) * 100.0
 
+    pnl_icon = "🟢" if net_pnl >= 0 else "🔴"
     sign = "+" if net_pnl >= 0 else ""
     return (
-        "📊 گزارش جامع حساب دمو (ADX Filter + Real WinRate)\n"
-        "──────────────────────\n"
-        f"💳 موجودی کل حساب: {balance:.2f} $\n"
-        f"🎯 کل معاملات بسته شده: {total}\n"
-        f"✅ موفق: {wins} | ❌ ناموفق: {losses}\n"
-        f"📈 درصد وین‌ریت واقعی: {winrate:.1f}%\n"
-        f"💰 سود/زیان خالص کل: {sign}{net_pnl:.2f} $\n"
-        f"📂 پوزیشن‌های باز فعلی: {active_count}\n\n"
-        "📌 آمار تفکیکی اهداف:\n"
-        f"• تعداد برخورد به TP1: {tp1_hits} بار\n"
-        f"• تعداد برخورد به TP2: {tp2_hits} بار\n"
-        f"• تعداد برخورد به TP3: {tp3_hits} بار\n"
-        "──────────────────────"
+        "✨ <b>داشبورد حساب دمو | ADX Filter</b> ✨\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💳 <b>موجودی:</b> {balance:.2f} $  ({sign}{roi_pct:.1f}%)\n"
+        f"{pnl_icon} <b>سود/زیان خالص:</b> {sign}{net_pnl:.2f} $\n"
+        f"🎯 <b>معاملات بسته:</b> {total}  (✅ {wins} | ❌ {losses})\n"
+        f"📂 <b>پوزیشن باز:</b> {active_count} / {MAX_OPEN_POSITIONS}\n\n"
+        f"📈 <b>وین‌ریت:</b> {winrate:.1f}%\n"
+        f"<code>[{progress_bar(winrate)}]</code>\n\n"
+        f"🏁 <b>مسیر ۱۰۰ معامله:</b> {min(total, 100)}/100\n"
+        f"<code>[{progress_bar(milestone_pct)}]</code>\n\n"
+        "🎯 <b>برخورد اهداف:</b>\n"
+        f"  ▫️ TP1: <b>{tp1_hits}</b>   ▫️ TP2: <b>{tp2_hits}</b>   ▫️ TP3: <b>{tp3_hits}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
 
 def build_positions_text() -> str:
     with STATE_LOCK:
         if not ACTIVE_POSITIONS:
-            return "📂 در حال حاضر هیچ پوزیشن بازی وجود ندارد."
-        lines = [f"📂 پوزیشن‌های باز ({len(ACTIVE_POSITIONS)}):"]
-        for pos in ACTIVE_POSITIONS:
+            return (
+                "📂 <b>پوزیشن‌های فعال</b>\n"
+                "────────────────────\n"
+                "فعلاً معاملهٔ بازی ثبت نشده؛ اسکنر منتظر سیگنال ADX ≥ "
+                f"{ADX_THRESHOLD:.0f} است."
+            )
+        lines = [f"📂 <b>پوزیشن‌های فعال ({len(ACTIVE_POSITIONS)}/{MAX_OPEN_POSITIONS})</b>", "────────────────────"]
+        for p in ACTIVE_POSITIONS:
+            side_icon = "🟢 LONG" if p.get("side") == "LONG" else "🔴 SHORT"
+            tp_marks = (
+                ("✓" if p.get("tp1_hit") else "·")
+                + ("✓" if p.get("tp2_hit") else "·")
+                + ("✓" if p.get("tp3_hit") else "·")
+            )
             lines.append(
-                f"• {pos.get('symbol')} | {pos.get('side')} | ورود: {pos.get('entry')} | حجم: {pos.get('margin', 0):.2f}$"
+                f"{side_icon} <b>{p.get('symbol')}</b> (ADX {p.get('adx')})\n"
+                f"  ورود: {p.get('entry')} | مارجین: {float(p.get('margin', 0)):.2f}$ | TP: {tp_marks}"
             )
         return "\n".join(lines)
+
+
+def build_status_text() -> str:
+    with STATE_LOCK:
+        last_scan = LAST_SCAN_AT or "هنوز انجام نشده"
+        err = LAST_ERROR or "بدون خطا ✅"
+        cycles = SCAN_CYCLES
+    return (
+        "⚙️ <b>وضعیت فنی ربات</b>\n"
+        "────────────────────\n"
+        f"🌐 جفت‌ارزها: {len(SYMBOLS)} نماد\n"
+        f"⚡ اهرم: {LEVERAGE}x | آستانه ADX: {ADX_THRESHOLD}\n"
+        f"⏱ فاصله اسکن: {SCAN_INTERVAL_SEC}s | سیکل‌ها: {cycles}\n"
+        f"🕒 آخرین اسکن: {last_scan}\n"
+        f"🩺 سلامت: {err}"
+    )
 
 
 # ==========================================
@@ -252,8 +275,7 @@ def build_positions_text() -> str:
 # ==========================================
 def fetch_ticker_price(symbol: str) -> Optional[float]:
     try:
-        url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
-        resp = requests.get(url, timeout=8)
+        resp = requests.get(f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}", timeout=8)
         if resp.ok:
             return float(resp.json()["price"])
     except Exception:
@@ -282,11 +304,9 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
             tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
             up = h - prev_h
             down = prev_l - l
-            pdm = up if (up > down and up > 0) else 0.0
-            mdm = down if (down > up and down > 0) else 0.0
             trs.append(tr)
-            plus_dm.append(pdm)
-            minus_dm.append(mdm)
+            plus_dm.append(up if (up > down and up > 0) else 0.0)
+            minus_dm.append(down if (down > up and down > 0) else 0.0)
 
         period = 14
         atr = sum(trs[-period:]) / period
@@ -303,16 +323,14 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
         side = "LONG" if plus_di > minus_di else "SHORT"
         entry = closes[-1]
         if side == "LONG":
-            tp1, tp2, tp3 = entry * 1.01, entry * 1.02, entry * 1.035
-            sl = entry * 0.985
+            tp1, tp2, tp3, sl = entry * 1.01, entry * 1.02, entry * 1.035, entry * 0.985
         else:
-            tp1, tp2, tp3 = entry * 0.99, entry * 0.98, entry * 0.965
-            sl = entry * 1.015
+            tp1, tp2, tp3, sl = entry * 0.99, entry * 0.98, entry * 0.965, entry * 1.015
 
         return {
             "symbol": symbol,
             "side": side,
-            "adx": round(adx, 2),
+            "adx": round(adx, 1),
             "entry": entry,
             "tp1": tp1,
             "tp2": tp2,
@@ -325,10 +343,14 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 def evaluate_positions_and_scan() -> None:
-    global LAST_SCAN_AT, LAST_ERROR, PAPER_BALANCE
+    global LAST_SCAN_AT, LAST_ERROR, PAPER_BALANCE, SCAN_CYCLES
+    closed_notices: List[str] = []
+    opened_notices: List[str] = []
+
     try:
         with STATE_LOCK:
             positions_copy = list(ACTIVE_POSITIONS)
+            admin_id = ADMIN_CHAT_ID
 
         for pos in positions_copy:
             price = fetch_ticker_price(pos["symbol"])
@@ -375,7 +397,10 @@ def evaluate_positions_and_scan() -> None:
                         "tp3_hit": bool(pos.get("tp3_hit")),
                         "closed_at": utc_now_str(),
                     })
-                    save_database()
+                    save_database_unlocked()
+                icon = "✅" if pnl_usd > 0 else "❌"
+                sign = "+" if pnl_usd >= 0 else ""
+                closed_notices.append(f"{icon} بسته شد: <b>{pos['symbol']}</b> ({side}) | {sign}{pnl_usd:.2f} $")
 
         with STATE_LOCK:
             can_open = len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS and PAPER_BALANCE >= 10.0
@@ -388,20 +413,27 @@ def evaluate_positions_and_scan() -> None:
                     continue
                 signal = compute_adx_signal(symbol)
                 if signal:
-                    signal["margin"] = margin_to_use
-                    signal["tp1_hit"] = False
-                    signal["tp2_hit"] = False
-                    signal["tp3_hit"] = False
+                    signal.update({"margin": margin_to_use, "tp1_hit": False, "tp2_hit": False, "tp3_hit": False})
                     with STATE_LOCK:
                         if len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS:
                             ACTIVE_POSITIONS.append(signal)
-                            save_database()
+                            save_database_unlocked()
+                    opened_notices.append(
+                        f"🚀 باز شد: <b>{symbol}</b> ({signal['side']}) | ADX {signal['adx']} | مارجین {margin_to_use:.2f}$"
+                    )
                     break
 
-        LAST_SCAN_AT = utc_now_str()
-        LAST_ERROR = None
+        with STATE_LOCK:
+            SCAN_CYCLES += 1
+            LAST_SCAN_AT = utc_now_str()
+            LAST_ERROR = None
+
+        if admin_id and (closed_notices or opened_notices):
+            summary = "\n".join(closed_notices + opened_notices)
+            send_bale_message(admin_id, f"🔔 <b>به‌روزرسانی معاملات</b>\n{summary}")
     except Exception as exc:
-        LAST_ERROR = str(exc)
+        with STATE_LOCK:
+            LAST_ERROR = str(exc)
         logger.error("خطا در حلقه اسکن: %s", exc)
 
 
@@ -412,7 +444,7 @@ def background_scanner_loop() -> None:
 
 
 # ==========================================
-# پردازش آپدیت‌های بله (بدون نیاز به /start)
+# اجرای دستورات و وب‌هوک
 # ==========================================
 def execute_command(chat_id: int, command_key: str) -> None:
     if command_key == "report":
@@ -424,15 +456,23 @@ def execute_command(chat_id: int, command_key: str) -> None:
             total = len(TRADE_HISTORY)
             wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
             wr = (wins / total * 100.0) if total > 0 else 0.0
-        send_bale_message(chat_id, f"📈 وین‌ریت فعلی: {wr:.1f}% ({wins}/{total})")
+        send_bale_message(
+            chat_id,
+            f"📈 <b>وین‌ریت واقعی</b>\n<code>[{progress_bar(wr)}]</code> <b>{wr:.1f}%</b> ({wins}/{total})",
+        )
     elif command_key == "refresh":
         evaluate_positions_and_scan()
         send_bale_message(chat_id, build_report_text())
+    elif command_key == "status":
+        send_bale_message(chat_id, build_status_text())
     elif command_key == "reset":
         reset_all_data(preserve_admin=True)
         send_bale_message(
             chat_id,
-            f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
+            "♻️ <b>ریست کامل انجام شد</b>\n"
+            "────────────────────\n"
+            f"💳 موجودی شروع: <b>{INITIAL_BALANCE:.2f} $</b>\n"
+            "🎯 شمارنده معاملات و پوزیشن‌ها صفر شد.",
         )
 
 
@@ -441,28 +481,25 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
 
     if "callback_query" in update:
         cq = update["callback_query"]
-        cq_id = cq.get("id", "")
-        data = cq.get("data", "")
-        msg = cq.get("message", {})
-        chat_id = msg.get("chat", {}).get("id")
+        chat_id = cq.get("message", {}).get("chat", {}).get("id")
         if not chat_id:
             return
-
         with STATE_LOCK:
             ADMIN_CHAT_ID = chat_id
-            save_database()
-
+            save_database_unlocked()
         mapping = {
             "cmd_report": ("report", "در حال ارسال گزارش..."),
             "cmd_positions": ("positions", None),
             "cmd_winrate": ("winrate", None),
-            "cmd_refresh": ("refresh", "بروز شد"),
-            "cmd_reset": ("reset", "آمار صفر شد"),
+            "cmd_refresh": ("refresh", "اسکن انجام شد"),
+            "cmd_status": ("status", None),
+            "cmd_reset": ("reset", "صفر شد"),
         }
+        data = cq.get("data", "")
         if data in mapping:
-            cmd_key, ack_text = mapping[data]
-            answer_callback_query(cq_id, ack_text)
-            execute_command(chat_id, cmd_key)
+            key, ack = mapping[data]
+            answer_callback_query(cq.get("id", ""), ack)
+            execute_command(chat_id, key)
         return
 
     msg = update.get("message") or update.get("edited_message")
@@ -476,7 +513,7 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
     with STATE_LOCK:
         if ADMIN_CHAT_ID != chat_id:
             ADMIN_CHAT_ID = chat_id
-            save_database()
+            save_database_unlocked()
 
     cmd = text.lower()
     if text == "📊 گزارش جامع" or cmd in ("/start", "/report", "/stats", "گزارش", "آمار", "شروع", "منو"):
@@ -485,12 +522,17 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
         execute_command(chat_id, "positions")
     elif text == "📈 وین‌ریت" or cmd in ("/winrate", "وین‌ریت"):
         execute_command(chat_id, "winrate")
-    elif text == "🔄 تازه‌سازی" or cmd in ("/refresh", "تازه‌سازی"):
+    elif text in ("🔄 اسکن فوری", "🔄 تازه‌سازی") or cmd in ("/refresh", "تازه‌سازی"):
         execute_command(chat_id, "refresh")
+    elif text == "⚙️ وضعیت ربات" or cmd in ("/status", "وضعیت"):
+        execute_command(chat_id, "status")
     elif text == "♻️ ریست کامل" or cmd in ("/reset", "ریست", "صفر"):
         execute_command(chat_id, "reset")
     else:
-        send_bale_message(chat_id, "از منوی پایین صفحه استفاده کنید:")
+        send_bale_message(
+            chat_id,
+            "✨ از منوی پایین صفحه برای گزارش، پوزیشن‌ها یا اسکن فوری استفاده کنید.",
+        )
 
 
 # ==========================================
@@ -506,6 +548,7 @@ def health():
         "balance": PAPER_BALANCE,
         "closed_trades": len(TRADE_HISTORY),
         "open_positions": len(ACTIVE_POSITIONS),
+        "scan_cycles": SCAN_CYCLES,
         "last_scan_at": LAST_SCAN_AT,
         "last_error": LAST_ERROR,
     })
@@ -513,8 +556,7 @@ def health():
 
 @app.post("/webhook")
 def webhook():
-    update = request.get_json(silent=True) or {}
-    handle_bale_update(update)
+    handle_bale_update(request.get_json(silent=True) or {})
     return jsonify({"ok": True})
 
 
@@ -522,10 +564,7 @@ def webhook():
 def admin_reset():
     reset_all_data(preserve_admin=True)
     if ADMIN_CHAT_ID:
-        send_bale_message(
-            ADMIN_CHAT_ID,
-            f"♻️ ریست کامل از طریق API انجام شد.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
-        )
+        send_bale_message(ADMIN_CHAT_ID, f"♻️ ریست کامل انجام شد. موجودی: {INITIAL_BALANCE:.2f} $")
     return jsonify({"ok": True, "balance": PAPER_BALANCE})
 
 
