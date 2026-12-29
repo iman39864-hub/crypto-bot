@@ -53,12 +53,10 @@ LAST_FETCH_ERROR: Optional[str] = None
 LAST_FAILED_COUNT: int = 0
 SCAN_CYCLES: int = 0
 
-BTN_REPORT = "📊 گزارش جامع"
+BTN_REPORT = "📊 گزارش"
 BTN_POSITIONS = "📂 پوزیشن‌ها"
-BTN_WINRATE = "📈 وین‌ریت"
-BTN_REFRESH = "🔄 اسکن فوری"
-BTN_STATUS = "⚙️ وضعیت ربات"
-BTN_RESET = "♻️ ریست کامل"
+BTN_REFRESH = "🔄 اسکن"
+BTN_RESET = "♻️ ریست"
 
 
 def utc_now_str() -> str:
@@ -127,32 +125,18 @@ def load_database() -> None:
 
 
 # ==========================================
-# منوی ثابت پایین صفحه و ارتباط با بله
+# منوی ۴ گزینه‌ای ثابت پایین صفحه و ارتباط با بله
 # ==========================================
 def get_bottom_reply_keyboard() -> Dict[str, Any]:
     return {
         "keyboard": [
             [{"text": BTN_REPORT}, {"text": BTN_POSITIONS}],
-            [{"text": BTN_WINRATE}, {"text": BTN_REFRESH}],
-            [{"text": BTN_STATUS}, {"text": BTN_RESET}],
+            [{"text": BTN_REFRESH}, {"text": BTN_RESET}],
         ],
         "resize_keyboard": True,
         "one_time_keyboard": False,
         "is_persistent": True,
     }
-
-
-def answer_callback_query(callback_query_id: str, text: Optional[str] = None) -> None:
-    if not BALE_BOT_TOKEN or not callback_query_id:
-        return
-    payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
-    if text:
-        payload["text"] = text
-        payload["show_alert"] = False
-    try:
-        requests.post(f"{BASE_URL}/answerCallbackQuery", json=payload, timeout=10)
-    except Exception as exc:
-        logger.error("خطا در پاسخ به callback_query: %s", exc)
 
 
 def send_bale_message(
@@ -251,24 +235,6 @@ def build_positions_text() -> str:
                 f"  ورود: {p.get('entry')} | مارجین: {float(p.get('margin', 0)):.2f}$ | TP: {tp_marks}"
             )
         return "\n".join(lines)
-
-
-def build_status_text() -> str:
-    with STATE_LOCK:
-        last_scan = LAST_SCAN_AT or "هنوز انجام نشده"
-        err = LAST_ERROR or LAST_FETCH_ERROR or "بدون خطا ✅"
-        cycles = SCAN_CYCLES
-        failed_cnt = LAST_FAILED_COUNT
-    return (
-        "⚙️ <b>وضعیت فنی ربات</b>\n"
-        "────────────────────\n"
-        f"🌐 جفت‌ارزها: {len(SYMBOLS)} نماد\n"
-        f"⚡ اهرم: {LEVERAGE}x | آستانه ADX: {ADX_THRESHOLD}\n"
-        f"⏱ فاصله اسکن: {SCAN_INTERVAL_SEC}s | سیکل‌ها: {cycles}\n"
-        f"🕒 آخرین اسکن: {last_scan}\n"
-        f"⚠️ خطای نماد در آخرین سیکل: {failed_cnt}\n"
-        f"🩺 سلامت: {err}"
-    )
 
 
 # ==========================================
@@ -480,23 +446,12 @@ def background_scanner_loop() -> None:
 # ==========================================
 def execute_command(chat_id: int, command_key: str) -> None:
     if command_key == "report":
-        send_bale_message(chat_id, build_report_text())
+        send_bale_message(chat_id, build_report_text(), reply_markup=get_bottom_reply_keyboard())
     elif command_key == "positions":
-        send_bale_message(chat_id, build_positions_text())
-    elif command_key == "winrate":
-        with STATE_LOCK:
-            total = len(TRADE_HISTORY)
-            wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
-            wr = (wins / total * 100.0) if total > 0 else 0.0
-        send_bale_message(
-            chat_id,
-            f"📈 <b>وین‌ریت واقعی</b>\n[{progress_bar(wr)}] <b>{wr:.1f}%</b> ({wins}/{total})",
-        )
+        send_bale_message(chat_id, build_positions_text(), reply_markup=get_bottom_reply_keyboard())
     elif command_key == "refresh":
         evaluate_positions_and_scan()
-        send_bale_message(chat_id, build_report_text())
-    elif command_key == "status":
-        send_bale_message(chat_id, build_status_text())
+        send_bale_message(chat_id, build_report_text(), reply_markup=get_bottom_reply_keyboard())
     elif command_key == "reset":
         reset_all_data(preserve_admin=True)
         send_bale_message(
@@ -505,34 +460,12 @@ def execute_command(chat_id: int, command_key: str) -> None:
             "────────────────────\n"
             f"💳 موجودی شروع: <b>{INITIAL_BALANCE:.2f} $</b>\n"
             "🎯 شمارنده معاملات و پوزیشن‌ها صفر شد.",
+            reply_markup=get_bottom_reply_keyboard(),
         )
 
 
 def handle_bale_update(update: Dict[str, Any]) -> None:
     global ADMIN_CHAT_ID
-
-    if "callback_query" in update:
-        cq = update["callback_query"]
-        chat_id = cq.get("message", {}).get("chat", {}).get("id")
-        if not chat_id:
-            return
-        with STATE_LOCK:
-            ADMIN_CHAT_ID = chat_id
-            save_database_unlocked()
-        mapping = {
-            "cmd_report": ("report", "در حال ارسال گزارش..."),
-            "cmd_positions": ("positions", None),
-            "cmd_winrate": ("winrate", None),
-            "cmd_refresh": ("refresh", "اسکن انجام شد"),
-            "cmd_status": ("status", None),
-            "cmd_reset": ("reset", "صفر شد"),
-        }
-        data = cq.get("data", "")
-        if data in mapping:
-            key, ack = mapping[data]
-            answer_callback_query(cq.get("id", ""), ack)
-            execute_command(chat_id, key)
-        return
 
     msg = update.get("message") or update.get("edited_message")
     if not msg:
@@ -552,18 +485,15 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
         execute_command(chat_id, "report")
     elif text == BTN_POSITIONS or cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
         execute_command(chat_id, "positions")
-    elif text == BTN_WINRATE or cmd in ("/winrate", "وین‌ریت"):
-        execute_command(chat_id, "winrate")
-    elif text in (BTN_REFRESH, "🔄 تازه‌سازی") or cmd in ("/refresh", "تازه‌سازی", "اسکن فوری"):
+    elif text in (BTN_REFRESH, "🔄 تازه‌سازی") or cmd in ("/refresh", "تازه‌سازی", "اسکن"):
         execute_command(chat_id, "refresh")
-    elif text == BTN_STATUS or cmd in ("/status", "وضعیت"):
-        execute_command(chat_id, "status")
     elif text == BTN_RESET or cmd in ("/reset", "ریست", "صفر"):
         execute_command(chat_id, "reset")
     else:
         send_bale_message(
             chat_id,
-            "✨ از منوی پایین صفحه برای گزارش، پوزیشن‌ها یا اسکن فوری استفاده کنید.",
+            "از منوی پایین صفحه استفاده کنید.",
+            reply_markup=get_bottom_reply_keyboard(),
         )
 
 
