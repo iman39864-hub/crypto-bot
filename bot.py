@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from flask import Flask, jsonify, request
@@ -30,6 +30,7 @@ LEVERAGE = int(os.getenv("LEVERAGE", "10"))
 ADX_THRESHOLD = float(os.getenv("ADX_THRESHOLD", "25.0"))
 RESET_ON_BOOT = os.getenv("RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
 ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
+BALE_PARSE_MODE = os.getenv("BALE_PARSE_MODE", "HTML").strip()
 
 SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT",
@@ -48,7 +49,16 @@ ACTIVE_POSITIONS: List[Dict[str, Any]] = []
 TRADE_HISTORY: List[Dict[str, Any]] = []
 LAST_SCAN_AT: Optional[str] = None
 LAST_ERROR: Optional[str] = None
+LAST_FETCH_ERROR: Optional[str] = None
+LAST_FAILED_COUNT: int = 0
 SCAN_CYCLES: int = 0
+
+BTN_REPORT = "📊 گزارش جامع"
+BTN_POSITIONS = "📂 پوزیشن‌ها"
+BTN_WINRATE = "📈 وین‌ریت"
+BTN_REFRESH = "🔄 اسکن فوری"
+BTN_STATUS = "⚙️ وضعیت ربات"
+BTN_RESET = "♻️ ریست کامل"
 
 
 def utc_now_str() -> str:
@@ -59,16 +69,6 @@ def progress_bar(percent: float, length: int = 10) -> str:
     clamped = max(0.0, min(100.0, percent))
     filled = round((clamped / 100.0) * length)
     return "▓" * filled + "░" * (length - filled)
-
-
-def build_empty_db(admin_chat_id: Optional[int] = None) -> Dict[str, Any]:
-    return {
-        "paper_balance": INITIAL_BALANCE,
-        "admin_chat_id": admin_chat_id,
-        "active_positions": [],
-        "trade_history": [],
-        "reset_at": utc_now_str(),
-    }
 
 
 def save_database_unlocked() -> None:
@@ -89,7 +89,8 @@ def save_database_unlocked() -> None:
 
 
 def reset_all_data(preserve_admin: bool = True) -> None:
-    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, LAST_ERROR, SCAN_CYCLES
+    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID
+    global LAST_ERROR, LAST_FETCH_ERROR, LAST_FAILED_COUNT, SCAN_CYCLES
     with STATE_LOCK:
         if not preserve_admin:
             ADMIN_CHAT_ID = None
@@ -97,6 +98,8 @@ def reset_all_data(preserve_admin: bool = True) -> None:
         ACTIVE_POSITIONS = []
         TRADE_HISTORY = []
         LAST_ERROR = None
+        LAST_FETCH_ERROR = None
+        LAST_FAILED_COUNT = 0
         SCAN_CYCLES = 0
         save_database_unlocked()
     logger.info("ریست کامل انجام شد. موجودی اولیه: %.2f $", INITIAL_BALANCE)
@@ -129,18 +132,9 @@ def load_database() -> None:
 def get_bottom_reply_keyboard() -> Dict[str, Any]:
     return {
         "keyboard": [
-            [
-                {"text": "📊 گزارش جامع"},
-                {"text": "📂 پوزیشن‌ها"},
-            ],
-            [
-                {"text": "📈 وین‌ریت"},
-                {"text": "🔄 اسکن فوری"},
-            ],
-            [
-                {"text": "⚙️ وضعیت ربات"},
-                {"text": "♻️ ریست کامل"},
-            ],
+            [{"text": BTN_REPORT}, {"text": BTN_POSITIONS}],
+            [{"text": BTN_WINRATE}, {"text": BTN_REFRESH}],
+            [{"text": BTN_STATUS}, {"text": BTN_RESET}],
         ],
         "resize_keyboard": True,
         "one_time_keyboard": False,
@@ -170,12 +164,17 @@ def send_bale_message(
     if not BALE_BOT_TOKEN or not chat_id:
         return
     payload: Dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if BALE_PARSE_MODE:
+        payload["parse_mode"] = BALE_PARSE_MODE
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     elif keep_menu:
         payload["reply_markup"] = get_bottom_reply_keyboard()
     try:
         resp = requests.post(f"{BASE_URL}/sendMessage", json=payload, timeout=15)
+        if not resp.ok and BALE_PARSE_MODE:
+            payload.pop("parse_mode", None)
+            resp = requests.post(f"{BASE_URL}/sendMessage", json=payload, timeout=15)
         if not resp.ok:
             logger.error("خطای ارسال پیام بله (%s): %s", resp.status_code, resp.text)
     except Exception as exc:
@@ -257,8 +256,9 @@ def build_positions_text() -> str:
 def build_status_text() -> str:
     with STATE_LOCK:
         last_scan = LAST_SCAN_AT or "هنوز انجام نشده"
-        err = LAST_ERROR or "بدون خطا ✅"
+        err = LAST_ERROR or LAST_FETCH_ERROR or "بدون خطا ✅"
         cycles = SCAN_CYCLES
+        failed_cnt = LAST_FAILED_COUNT
     return (
         "⚙️ <b>وضعیت فنی ربات</b>\n"
         "────────────────────\n"
@@ -266,33 +266,54 @@ def build_status_text() -> str:
         f"⚡ اهرم: {LEVERAGE}x | آستانه ADX: {ADX_THRESHOLD}\n"
         f"⏱ فاصله اسکن: {SCAN_INTERVAL_SEC}s | سیکل‌ها: {cycles}\n"
         f"🕒 آخرین اسکن: {last_scan}\n"
+        f"⚠️ خطای نماد در آخرین سیکل: {failed_cnt}\n"
         f"🩺 سلامت: {err}"
     )
 
 
 # ==========================================
-# موتور اسکن و مدیریت معاملات دمو
+# موتور اسکن با Failover و تشخیص خطا
 # ==========================================
-def fetch_ticker_price(symbol: str) -> Optional[float]:
-    try:
-        resp = requests.get(f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}", timeout=8)
-        if resp.ok:
-            return float(resp.json()["price"])
-    except Exception:
-        pass
+def fetch_ticker_price_with_fallback(symbol: str) -> Optional[float]:
+    endpoints = [
+        f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}",
+        f"https://data-api.binance.vision/api/v3/ticker/price?symbol={symbol}",
+    ]
+    for url in endpoints:
+        try:
+            resp = requests.get(url, timeout=8)
+            if resp.ok:
+                return float(resp.json()["price"])
+        except Exception:
+            continue
     return None
 
 
-def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
-    try:
-        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1h&limit=40"
-        resp = requests.get(url, timeout=10)
-        if not resp.ok:
-            return None
-        klines = resp.json()
-        if len(klines) < 20:
-            return None
+def fetch_klines_with_fallback(
+    symbol: str, interval: str = "1h", limit: int = 40
+) -> Tuple[Optional[List[Any]], Optional[str]]:
+    endpoints = [
+        f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}",
+        f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}",
+    ]
+    last_err: Optional[str] = None
+    for url in endpoints:
+        try:
+            resp = requests.get(url, timeout=10)
+            if resp.ok:
+                return resp.json(), None
+            last_err = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+    return None, last_err
 
+
+def compute_adx_signal(symbol: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    klines, fetch_err = fetch_klines_with_fallback(symbol, interval="1h", limit=40)
+    if fetch_err or not klines or len(klines) < 20:
+        return None, fetch_err or "short_klines"
+
+    try:
         highs = [float(k[2]) for k in klines]
         lows = [float(k[3]) for k in klines]
         closes = [float(k[4]) for k in klines]
@@ -311,14 +332,14 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
         period = 14
         atr = sum(trs[-period:]) / period
         if atr == 0:
-            return None
+            return None, None
         plus_di = 100.0 * (sum(plus_dm[-period:]) / period) / atr
         minus_di = 100.0 * (sum(minus_dm[-period:]) / period) / atr
         denom = plus_di + minus_di
         adx = 100.0 * abs(plus_di - minus_di) / denom if denom > 0 else 0.0
 
         if adx < ADX_THRESHOLD:
-            return None
+            return None, None
 
         side = "LONG" if plus_di > minus_di else "SHORT"
         entry = closes[-1]
@@ -337,15 +358,19 @@ def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
             "tp3": tp3,
             "sl": sl,
             "opened_at": utc_now_str(),
-        }
-    except Exception:
-        return None
+        }, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def evaluate_positions_and_scan() -> None:
-    global LAST_SCAN_AT, LAST_ERROR, PAPER_BALANCE, SCAN_CYCLES
+    global LAST_SCAN_AT, LAST_ERROR, LAST_FETCH_ERROR, LAST_FAILED_COUNT
+    global PAPER_BALANCE, SCAN_CYCLES
+
     closed_notices: List[str] = []
     opened_notices: List[str] = []
+    failed_count = 0
+    first_fetch_err: Optional[str] = None
 
     try:
         with STATE_LOCK:
@@ -353,7 +378,7 @@ def evaluate_positions_and_scan() -> None:
             admin_id = ADMIN_CHAT_ID
 
         for pos in positions_copy:
-            price = fetch_ticker_price(pos["symbol"])
+            price = fetch_ticker_price_with_fallback(pos["symbol"])
             if price is None:
                 continue
             side = pos["side"]
@@ -411,7 +436,12 @@ def evaluate_positions_and_scan() -> None:
             for symbol in SYMBOLS:
                 if symbol in existing_symbols:
                     continue
-                signal = compute_adx_signal(symbol)
+                signal, fetch_err = compute_adx_signal(symbol)
+                if fetch_err:
+                    failed_count += 1
+                    if first_fetch_err is None:
+                        first_fetch_err = f"{symbol}: {fetch_err}"
+                    continue
                 if signal:
                     signal.update({"margin": margin_to_use, "tp1_hit": False, "tp2_hit": False, "tp3_hit": False})
                     with STATE_LOCK:
@@ -426,6 +456,8 @@ def evaluate_positions_and_scan() -> None:
         with STATE_LOCK:
             SCAN_CYCLES += 1
             LAST_SCAN_AT = utc_now_str()
+            LAST_FAILED_COUNT = failed_count
+            LAST_FETCH_ERROR = first_fetch_err
             LAST_ERROR = None
 
         if admin_id and (closed_notices or opened_notices):
@@ -516,17 +548,17 @@ def handle_bale_update(update: Dict[str, Any]) -> None:
             save_database_unlocked()
 
     cmd = text.lower()
-    if text == "📊 گزارش جامع" or cmd in ("/start", "/report", "/stats", "گزارش", "آمار", "شروع", "منو"):
+    if text == BTN_REPORT or cmd in ("/start", "/report", "/stats", "گزارش", "آمار", "شروع", "منو"):
         execute_command(chat_id, "report")
-    elif text == "📂 پوزیشن‌ها" or cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
+    elif text == BTN_POSITIONS or cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
         execute_command(chat_id, "positions")
-    elif text == "📈 وین‌ریت" or cmd in ("/winrate", "وین‌ریت"):
+    elif text == BTN_WINRATE or cmd in ("/winrate", "وین‌ریت"):
         execute_command(chat_id, "winrate")
-    elif text in ("🔄 اسکن فوری", "🔄 تازه‌سازی") or cmd in ("/refresh", "تازه‌سازی"):
+    elif text in (BTN_REFRESH, "🔄 تازه‌سازی") or cmd in ("/refresh", "تازه‌سازی", "اسکن فوری"):
         execute_command(chat_id, "refresh")
-    elif text == "⚙️ وضعیت ربات" or cmd in ("/status", "وضعیت"):
+    elif text == BTN_STATUS or cmd in ("/status", "وضعیت"):
         execute_command(chat_id, "status")
-    elif text == "♻️ ریست کامل" or cmd in ("/reset", "ریست", "صفر"):
+    elif text == BTN_RESET or cmd in ("/reset", "ریست", "صفر"):
         execute_command(chat_id, "reset")
     else:
         send_bale_message(
@@ -550,6 +582,8 @@ def health():
         "open_positions": len(ACTIVE_POSITIONS),
         "scan_cycles": SCAN_CYCLES,
         "last_scan_at": LAST_SCAN_AT,
+        "last_failed_count": LAST_FAILED_COUNT,
+        "last_fetch_error": LAST_FETCH_ERROR,
         "last_error": LAST_ERROR,
     })
 
