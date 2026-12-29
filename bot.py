@@ -1,616 +1,540 @@
-import time
-import threading
-import urllib3
-import requests
 import json
+import logging
 import os
-import pandas as pd
-import numpy as np
+import threading
+import time
 from datetime import datetime, timezone
-from flask import Flask, request, jsonify
+from typing import Any, Dict, List, Optional
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import requests
+from flask import Flask, jsonify, request
 
-TOKEN = os.getenv('BALE_BOT_TOKEN', '1918737723:3Unqmbyfho1KwFquFN1QkY9_0v9tT-AMdmg')
-BASE_URL = f'https://tapi.bale.ai/bot{TOKEN}'
-DB_FILE = 'positions_db.json'
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("crypto-bot")
 
-ADMIN_CHAT_ID = None
+# ==========================================
+# پیکربندی محیطی (Environment Variables)
+# ==========================================
+BALE_BOT_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
+BALE_API_BASE = os.getenv("BALE_API_BASE", "https://tapi.bale.ai").rstrip("/")
+BASE_URL = f"{BALE_API_BASE}/bot{BALE_BOT_TOKEN}"
 
-DEFAULT_MARGIN = 25.0
-LEVERAGE = 10
-INITIAL_BALANCE = 100.0
-FEE_RATE = 0.0005
-MAX_ACTIVE_POSITIONS = 2
+INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "100.0"))
+DB_FILE = os.getenv("DB_FILE", "positions_db.json")
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "60"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
+LEVERAGE = int(os.getenv("LEVERAGE", "10"))
+ADX_THRESHOLD = float(os.getenv("ADX_THRESHOLD", "25.0"))
+RESET_ON_BOOT = os.getenv("RESET_ON_BOOT", "true").strip().lower() in ("1", "true", "yes")
+ADMIN_CHAT_ID_ENV = os.getenv("ADMIN_CHAT_ID", "").strip()
 
-app = Flask(__name__)
-ERROR_LOGS = []
+SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT",
+    "AVAXUSDT", "DOTUSDT", "LINKUSDT", "TRXUSDT", "TONUSDT", "NEARUSDT", "ATOMUSDT",
+    "LTCUSDT", "BCHUSDT", "UNIUSDT", "APTUSDT", "ARBUSDT", "OPUSDT", "SUIUSDT",
+    "INJUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT", "AAVEUSDT", "MKRUSDT", "RUNEUSDT",
+]
 
-def log_error_to_bale(error_msg):
-    global ERROR_LOGS
-    print(f"[ERROR] {error_msg}")
-    ERROR_LOGS.append(error_msg)
-    if len(ERROR_LOGS) > 20:
-        ERROR_LOGS.pop(0)
-    if ADMIN_CHAT_ID:
-        send_bale_message(ADMIN_CHAT_ID, f"⚠️ **خطای سیستمی در ربات:**\n`{error_msg}`")
+# ==========================================
+# وضعیت در حافظه (State)
+# ==========================================
+STATE_LOCK = threading.Lock()
+ADMIN_CHAT_ID: Optional[int] = int(ADMIN_CHAT_ID_ENV) if ADMIN_CHAT_ID_ENV.isdigit() else None
+PAPER_BALANCE: float = INITIAL_BALANCE
+ACTIVE_POSITIONS: List[Dict[str, Any]] = []
+TRADE_HISTORY: List[Dict[str, Any]] = []
+LAST_SCAN_AT: Optional[str] = None
+LAST_ERROR: Optional[str] = None
 
-@app.route('/')
-def home():
-    return "Pro 30m Bot (ADX Trend Filter + Clean Stats) is running!", 200
 
-def load_database():
-    if os.path.exists(DB_FILE):
+def utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def build_empty_db(admin_chat_id: Optional[int] = None) -> Dict[str, Any]:
+    return {
+        "paper_balance": INITIAL_BALANCE,
+        "admin_chat_id": admin_chat_id,
+        "active_positions": [],
+        "trade_history": [],
+        "reset_at": utc_now_str(),
+    }
+
+
+def save_database() -> None:
+    payload = {
+        "paper_balance": PAPER_BALANCE,
+        "admin_chat_id": ADMIN_CHAT_ID,
+        "active_positions": ACTIVE_POSITIONS,
+        "trade_history": TRADE_HISTORY,
+        "updated_at": utc_now_str(),
+    }
+    tmp_file = f"{DB_FILE}.tmp"
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, DB_FILE)
+    except Exception as exc:
+        logger.error("خطا در ذخیره دیتابیس: %s", exc)
+
+
+def reset_all_data(preserve_admin: bool = True) -> None:
+    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, LAST_ERROR
+    with STATE_LOCK:
+        if not preserve_admin:
+            ADMIN_CHAT_ID = None
+        PAPER_BALANCE = INITIAL_BALANCE
+        ACTIVE_POSITIONS = []
+        TRADE_HISTORY = []
+        LAST_ERROR = None
+        empty_payload = build_empty_db(ADMIN_CHAT_ID)
         try:
-            with open(DB_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return data.get('active', []), data.get('history', []), data.get('admin_id', None), data.get('balance', INITIAL_BALANCE)
-        except Exception as e:
-            print(f"DB Load Error: {e}")
-    return [], [], None, INITIAL_BALANCE
+            with open(DB_FILE, "w", encoding="utf-8") as f:
+                json.dump(empty_payload, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.error("خطا در ریست فایل دیتابیس: %s", exc)
+    logger.info("تمام آمار و پوزیشن‌ها صفر و ریست شدند. موجودی: %.2f $", INITIAL_BALANCE)
 
-def save_database(active, history, admin_id, balance):
-    try:
-        data = {'active': active, 'history': history, 'admin_id': admin_id, 'balance': balance}
-        with open(DB_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-    except Exception as e:
-        print(f"DB Save Error: {e}")
 
-ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE = load_database()
-
-def format_price(price):
-    if price is None:
-        return "0.00"
-    if price < 0.0001:
-        return f"{price:.8f}"
-    elif price < 1:
-        return f"{price:.6f}"
-    elif price < 10:
-        return f"{price:.4f}"
-    else:
-        return f"{price:.2f}"
-
-def send_bale_message(chat_id, text, reply_markup=None, reply_to_message_id=None):
-    if not chat_id:
-        return None
-    url = f"{BASE_URL}/sendMessage"
-    payload = {'chat_id': chat_id, 'text': text, 'parse_mode': 'Markdown'}
-    if reply_markup:
-        payload['reply_markup'] = reply_markup
-    if reply_to_message_id:
-        payload['reply_to_message_id'] = reply_to_message_id
-    try:
-        response = requests.post(url, json=payload, timeout=15, verify=False)
-        if response.status_code == 200:
-            return response.json()
-    except Exception as e:
-        print(f"Send Message Error: {e}")
-    return None
-
-def edit_message_reply_markup(chat_id, message_id, reply_markup):
-    if not chat_id or not message_id:
+def load_database() -> None:
+    global PAPER_BALANCE, ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID
+    if RESET_ON_BOOT:
+        reset_all_data(preserve_admin=True)
         return
-    url = f"{BASE_URL}/editMessageReplyMarkup"
-    payload = {'chat_id': chat_id, 'message_id': message_id, 'reply_markup': reply_markup}
-    try:
-        requests.post(url, json=payload, timeout=10, verify=False)
-    except Exception as e:
-        pass
 
-def answer_callback_query(callback_query_id, text="انجام شد"):
-    url = f"{BASE_URL}/answerCallbackQuery"
-    payload = {'callback_query_id': callback_query_id, 'text': text, 'show_alert': False}
-    try:
-        requests.post(url, json=payload, timeout=10, verify=False)
-    except Exception as e:
-        pass
+    if not os.path.exists(DB_FILE):
+        reset_all_data(preserve_admin=True)
+        return
 
-def get_main_menu_keyboard():
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        with STATE_LOCK:
+            PAPER_BALANCE = float(data.get("paper_balance", INITIAL_BALANCE))
+            ACTIVE_POSITIONS = list(data.get("active_positions", []))
+            TRADE_HISTORY = list(data.get("trade_history", []))
+            saved_admin = data.get("admin_chat_id")
+            if ADMIN_CHAT_ID is None and saved_admin is not None:
+                ADMIN_CHAT_ID = int(saved_admin)
+    except Exception as exc:
+        logger.warning("فایل دیتابیس خراب یا ناقص بود، ریست انجام شد: %s", exc)
+        reset_all_data(preserve_admin=True)
+
+
+# ==========================================
+# کیبورد شیشه‌ای و توابع ارتباط با بله
+# ==========================================
+def get_main_inline_keyboard() -> Dict[str, Any]:
     return {
         "inline_keyboard": [
-            [{"text": "📈 پوزیشن‌های فعال", "callback_data": "active_positions"}, {"text": "📊 آمار و وین‌ریت", "callback_data": "stats"}],
-            [{"text": "⚙️ وضعیت سیستم", "callback_data": "bot_status"}, {"text": "🧪 تست سیگنال دستی", "callback_data": "test_signal"}],
-            [{"text": "🔄 ریست کامل حساب", "callback_data": "reset_stats"}]
+            [
+                {"text": "📊 گزارش جامع", "callback_data": "cmd_report"},
+                {"text": "📂 پوزیشن‌ها", "callback_data": "cmd_positions"},
+            ],
+            [
+                {"text": "📈 وین‌ریت", "callback_data": "cmd_winrate"},
+                {"text": "🔄 تازه‌سازی", "callback_data": "cmd_refresh"},
+            ],
+            [
+                {"text": "♻️ ریست کامل", "callback_data": "cmd_reset"},
+            ],
         ]
     }
 
-def get_signal_keyboard(symbol, p_data=None):
-    t1 = "✅ TP1 (30% بسته شد)" if (p_data and p_data.get('hit_tp1')) else "🎯 TP1 (30%)"
-    t2 = "✅ TP2 (تایید شده)" if (p_data and p_data.get('hit_tp2')) else "🎯 TP2 (40%)"
-    t3 = "✅ TP3 (تایید شده)" if (p_data and p_data.get('hit_tp3')) else "🎯 TP3 (30%)"
-    sl_text = "❌ SL (تایید شده)" if (p_data and p_data.get('hit_sl')) else "🛑 ثبت لمس SL"
-    return {
-        "inline_keyboard": [
-            [{"text": t1, "callback_data": f"tp1_{symbol}"}, {"text": t2, "callback_data": f"tp2_{symbol}"}],
-            [{"text": t3, "callback_data": f"tp3_{symbol}"}, {"text": sl_text, "callback_data": f"sl_{symbol}"}]
-        ]
-    }
 
-def fetch_historical_candles(symbol, interval="30m", limit=100):
-    url = f"https://api.toobit.com/quote/v1/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    session = requests.Session()
-    session.trust_env = False
+def answer_callback_query(callback_query_id: str, text: Optional[str] = None) -> None:
+    if not BALE_BOT_TOKEN or not callback_query_id:
+        return
+    payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+        payload["show_alert"] = False
     try:
-        response = session.get(url, timeout=10, verify=False)
-        data = response.json()
-        if isinstance(data, list) and len(data) > 0:
-            df = pd.DataFrame(data, columns=['time', 'open', 'high', 'low', 'close', 'volume', 'close_time', 'q_vol', 'trades', 't_buy_base', 't_buy_quote'])
-            df['close'] = df['close'].astype(float)
-            df['high'] = df['high'].astype(float)
-            df['low'] = df['low'].astype(float)
-            df['open'] = df['open'].astype(float)
-            df['volume'] = df['volume'].astype(float)
-            return df
-    except Exception as e:
-        print(f"Fetch candles error for {symbol}: {e}")
+        requests.post(f"{BASE_URL}/answerCallbackQuery", json=payload, timeout=10)
+    except Exception as exc:
+        logger.error("خطا در پاسخ به callback_query: %s", exc)
+
+
+def send_bale_message(
+    chat_id: int,
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+    keep_buttons: bool = True,
+) -> None:
+    if not BALE_BOT_TOKEN or not chat_id:
+        logger.warning("BALE_BOT_TOKEN یا chat_id تنظیم نشده است.")
+        return
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    elif keep_buttons:
+        payload["reply_markup"] = get_main_inline_keyboard()
+    try:
+        resp = requests.post(f"{BASE_URL}/sendMessage", json=payload, timeout=15)
+        if not resp.ok:
+            logger.error("خطای ارسال پیام بله (%s): %s", resp.status_code, resp.text)
+    except Exception as exc:
+        logger.error("استثنا در ارسال پیام بله: %s", exc)
+
+
+def set_bale_webhook(public_url: str) -> None:
+    if not BALE_BOT_TOKEN or not public_url:
+        return
+    webhook_url = f"{public_url.rstrip('/')}/webhook"
+    try:
+        resp = requests.post(
+            f"{BASE_URL}/setWebhook",
+            json={"url": webhook_url},
+            timeout=15,
+        )
+        logger.info("تنظیم وب‌هوک بله به %s -> %s", webhook_url, resp.text)
+    except Exception as exc:
+        logger.error("خطا در تنظیم وب‌هوک: %s", exc)
+
+
+# ==========================================
+# گزارش‌ها و محاسبات
+# ==========================================
+def build_report_text() -> str:
+    with STATE_LOCK:
+        total = len(TRADE_HISTORY)
+        wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
+        losses = total - wins
+        winrate = (wins / total * 100.0) if total > 0 else 0.0
+        net_pnl = PAPER_BALANCE - INITIAL_BALANCE
+        tp1_hits = sum(1 for t in TRADE_HISTORY if t.get("tp1_hit"))
+        tp2_hits = sum(1 for t in TRADE_HISTORY if t.get("tp2_hit"))
+        tp3_hits = sum(1 for t in TRADE_HISTORY if t.get("tp3_hit"))
+        balance = PAPER_BALANCE
+        active_count = len(ACTIVE_POSITIONS)
+
+    sign = "+" if net_pnl >= 0 else ""
+    return (
+        "📊 گزارش جامع حساب دمو (ADX Filter + Real WinRate):\n"
+        "──────────────────────\n"
+        f"💳 موجودی کل حساب: {balance:.2f} $\n"
+        f"🎯 کل معاملات بسته شده: {total}\n"
+        f"✅ موفق: {wins} | ❌ ناموفق: {losses}\n"
+        f"📈 درصد وین‌ریت واقعی: {winrate:.1f}%\n"
+        f"💰 سود/زیان خالص کل: {sign}{net_pnl:.2f} $\n"
+        f"📂 پوزیشن‌های باز فعلی: {active_count}\n\n"
+        "📌 آمار تفکیکی اهداف:\n"
+        f"• تعداد برخورد به TP1: `{tp1_hits}` بار\n"
+        f"• تعداد برخورد به TP2: `{tp2_hits}` بار\n"
+        f"• تعداد برخورد به TP3: `{tp3_hits}` بار\n"
+        "──────────────────────"
+    )
+
+
+def build_positions_text() -> str:
+    with STATE_LOCK:
+        if not ACTIVE_POSITIONS:
+            return "📂 در حال حاضر هیچ پوزیشن بازی وجود ندارد."
+        lines = [f"📂 پوزیشن‌های باز ({len(ACTIVE_POSITIONS)}):"]
+        for pos in ACTIVE_POSITIONS:
+            lines.append(
+                f"• {pos.get('symbol')} | {pos.get('side')} | ورود: {pos.get('entry')} | حجم: {pos.get('margin', 0):.2f}$"
+            )
+        return "\n".join(lines)
+
+
+# ==========================================
+# موتور اسکن و مدیریت معاملات دمو
+# ==========================================
+def fetch_ticker_price(symbol: str) -> Optional[float]:
+    try:
+        url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
+        resp = requests.get(url, timeout=8)
+        if resp.ok:
+            return float(resp.json()["price"])
+    except Exception:
+        pass
     return None
 
-def fetch_current_price(symbol):
-    url = f"https://api.toobit.com/quote/v1/ticker/price?symbol={symbol}"
-    session = requests.Session()
-    session.trust_env = False
+
+def compute_adx_signal(symbol: str) -> Optional[Dict[str, Any]]:
+    """
+    دریافت کندل‌های 1h برای محاسبه ساده ADX و جهت روند.
+    در صورت عدم دسترسی به API، None برمی‌گرداند.
+    """
     try:
-        response = session.get(url, timeout=8, verify=False)
-        data = response.json()
-        if isinstance(data, list) and len(data) > 0:
-            item = data[0]
-            if isinstance(item, dict):
-                for k in ['price', 'p', 'lastPrice', 'last']:
-                    if k in item: return float(item[k])
-        elif isinstance(data, dict):
-            for k in ['price', 'p', 'lastPrice', 'last']:
-                if k in data: return float(data[k])
-            for key in ['result', 'data']:
-                if key in data:
-                    res = data[key]
-                    if isinstance(res, dict):
-                        for k in ['price', 'p', 'lastPrice', 'last']:
-                            if k in res: return float(res[k])
-                    elif isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
-                        for k in ['price', 'p', 'lastPrice', 'last']:
-                            if k in res[0]: return float(res[0][k])
+        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1h&limit=40"
+        resp = requests.get(url, timeout=10)
+        if not resp.ok:
+            return None
+        klines = resp.json()
+        if len(klines) < 20:
+            return None
+
+        highs = [float(k[2]) for k in klines]
+        lows = [float(k[3]) for k in klines]
+        closes = [float(k[4]) for k in klines]
+
+        trs, plus_dm, minus_dm = [], [], []
+        for i in range(1, len(klines)):
+            h, l, prev_c = highs[i], lows[i], closes[i - 1]
+            prev_h, prev_l = highs[i - 1], lows[i - 1]
+            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
+            up = h - prev_h
+            down = prev_l - l
+            pdm = up if (up > down and up > 0) else 0.0
+            mdm = down if (down > up and down > 0) else 0.0
+            trs.append(tr)
+            plus_dm.append(pdm)
+            minus_dm.append(mdm)
+
+        period = 14
+        atr = sum(trs[-period:]) / period
+        if atr == 0:
+            return None
+        plus_di = 100.0 * (sum(plus_dm[-period:]) / period) / atr
+        minus_di = 100.0 * (sum(minus_dm[-period:]) / period) / atr
+        denom = plus_di + minus_di
+        adx = 100.0 * abs(plus_di - minus_di) / denom if denom > 0 else 0.0
+
+        if adx < ADX_THRESHOLD:
+            return None
+
+        side = "LONG" if plus_di > minus_di else "SHORT"
+        entry = closes[-1]
+        if side == "LONG":
+            tp1, tp2, tp3 = entry * 1.01, entry * 1.02, entry * 1.035
+            sl = entry * 0.985
+        else:
+            tp1, tp2, tp3 = entry * 0.99, entry * 0.98, entry * 0.965
+            sl = entry * 1.015
+
+        return {
+            "symbol": symbol,
+            "side": side,
+            "adx": round(adx, 2),
+            "entry": entry,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "sl": sl,
+            "opened_at": utc_now_str(),
+        }
+    except Exception:
         return None
-    except Exception as e:
-        return None
 
-def calculate_adx(df, period=14):
-    alpha = 1 / period
-    df['tr0'] = abs(df['high'] - df['low'])
-    df['tr1'] = abs(df['high'] - df['close'].shift())
-    df['tr2'] = abs(df['low'] - df['close'].shift())
-    df['tr'] = pd.concat([df['tr0'], df['tr1'], df['tr2']], axis=1).max(axis=1)
-    
-    df['up_move'] = df['high'] - df['high'].shift()
-    df['down_move'] = df['low'].shift() - df['low']
-    
-    df['plus_dm'] = np.where((df['up_move'] > df['down_move']) & (df['up_move'] > 0), df['up_move'], 0.0)
-    df['minus_dm'] = np.where((df['down_move'] > df['up_move']) & (df['down_move'] > 0), df['down_move'], 0.0)
-    
-    df['tr_smoothed'] = df['tr'].ewm(alpha=alpha, adjust=False).mean()
-    df['plus_di'] = 100 * (df['plus_dm'].ewm(alpha=alpha, adjust=False).mean() / df['tr_smoothed'])
-    df['minus_di'] = 100 * (df['minus_dm'].ewm(alpha=alpha, adjust=False).mean() / df['tr_smoothed'])
-    
-    df['dx'] = 100 * abs(df['plus_di'] - df['minus_di']) / (df['plus_di'] + df['minus_di'])
-    df['adx'] = df['dx'].ewm(alpha=alpha, adjust=False).mean()
-    return df['adx']
 
-def calculate_indicators(df):
-    df['ema20'] = df['close'].ewm(span=20, adjust=False).mean()
-    df['ema50'] = df['close'].ewm(span=50, adjust=False).mean()
-    df['vol_ma20'] = df['volume'].rolling(window=20).mean()
-    
-    delta = df['close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / loss
-    df['rsi'] = 100 - (100 / (1 + rs))
-    df['rsi_slope'] = df['rsi'].diff()
-    
-    high_low = df['high'] - df['low']
-    high_close = np.abs(df['high'] - df['close'].shift())
-    low_close = np.abs(df['low'] - df['close'].shift())
-    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df['atr'] = true_range.rolling(window=14).mean()
-    df['adx'] = calculate_adx(df)
-    return df
+def evaluate_positions_and_scan() -> None:
+    global LAST_SCAN_AT, LAST_ERROR
+    try:
+        with STATE_LOCK:
+            positions_copy = list(ACTIVE_POSITIONS)
 
-def get_market_trend_and_higher_atr(symbol):
-    df_1h = fetch_historical_candles(symbol, "1h", 100)
-    if df_1h is not None and len(df_1h) > 50:
-        df_1h['ema20'] = df_1h['close'].ewm(span=20, adjust=False).mean()
-        df_1h['ema50'] = df_1h['close'].ewm(span=50, adjust=False).mean()
-        df_1h['ema200'] = df_1h['close'].ewm(span=200, adjust=False).mean() if len(df_1h) >= 200 else df_1h['ema50']
-        
-        high_low = df_1h['high'] - df_1h['low']
-        high_close = np.abs(df_1h['high'] - df_1h['close'].shift())
-        low_close = np.abs(df_1h['low'] - df_1h['close'].shift())
-        true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-        df_1h['atr1h'] = true_range.rolling(window=14).mean()
+        # 1. بررسی پوزیشن‌های باز
+        for pos in positions_copy:
+            price = fetch_ticker_price(pos["symbol"])
+            if price is None:
+                continue
+            side = pos["side"]
+            entry = float(pos["entry"])
+            margin = float(pos["margin"])
 
-        last = df_1h.iloc[-1]
-        trend = 'BULLISH' if last['ema20'] > last['ema50'] and last['close'] > last['ema200'] else ('BEARISH' if last['ema20'] < last['ema50'] and last['close'] < last['ema200'] else 'NEUTRAL')
-        return trend, last.get('atr1h', 0)
-    return 'NEUTRAL', 0
+            if side == "LONG":
+                if price >= pos["tp1"]:
+                    pos["tp1_hit"] = True
+                if price >= pos["tp2"]:
+                    pos["tp2_hit"] = True
+                if price >= pos["tp3"]:
+                    pos["tp3_hit"] = True
+                pnl_pct = ((price - entry) / entry) * LEVERAGE
+                hit_sl = price <= pos["sl"]
+                hit_tp3 = price >= pos["tp3"]
+            else:
+                if price <= pos["tp1"]:
+                    pos["tp1_hit"] = True
+                if price <= pos["tp2"]:
+                    pos["tp2_hit"] = True
+                if price <= pos["tp3"]:
+                    pos["tp3_hit"] = True
+                pnl_pct = ((entry - price) / entry) * LEVERAGE
+                hit_sl = price >= pos["sl"]
+                hit_tp3 = price <= pos["tp3"]
 
-def is_good_trading_session():
-    now_utc = datetime.now(timezone.utc)
-    hour = now_utc.hour
-    weekday = now_utc.weekday()
-    
-    if 1 <= hour <= 6:
-        return False
-    if weekday == 5 or weekday == 6:
-        return False
-    return True
+            if hit_sl or hit_tp3:
+                pnl_usd = max(-margin, margin * pnl_pct)
+                with STATE_LOCK:
+                    global PAPER_BALANCE
+                    PAPER_BALANCE = max(0.0, PAPER_BALANCE + pnl_usd)
+                    ACTIVE_POSITIONS[:] = [p for p in ACTIVE_POSITIONS if p is not pos]
+                    TRADE_HISTORY.append({
+                        "symbol": pos["symbol"],
+                        "side": side,
+                        "entry": entry,
+                        "exit": price,
+                        "pnl": round(pnl_usd, 2),
+                        "tp1_hit": bool(pos.get("tp1_hit")),
+                        "tp2_hit": bool(pos.get("tp2_hit")),
+                        "tp3_hit": bool(pos.get("tp3_hit")),
+                        "closed_at": utc_now_str(),
+                    })
+                    save_database()
 
-def analyze_and_open_position(symbol):
-    global ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE
-    
-    if len(ACTIVE_POSITIONS) >= MAX_ACTIVE_POSITIONS:
-        return False
-        
-    if any(p['symbol'] == symbol for p in ACTIVE_POSITIONS):
-        return False
+        # 2. اسکن برای ورود جدید
+        with STATE_LOCK:
+            can_open = len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS and PAPER_BALANCE >= 10.0
+            existing_symbols = {p["symbol"] for p in ACTIVE_POSITIONS}
+            margin_to_use = round(PAPER_BALANCE * 0.25, 2)
 
-    if not is_good_trading_session():
-        return False
-
-    df = fetch_historical_candles(symbol, "30m", 100)
-    if df is None or len(df) < 30:
-        return False
-
-    df = calculate_indicators(df)
-    last = df.iloc[-1]
-    price = last['close']
-    ema20 = last['ema20']
-    ema50 = last['ema50']
-    rsi = last['rsi']
-    rsi_slope = last['rsi_slope']
-    atr = last['atr']
-    volume = last['volume']
-    vol_ma20 = last['vol_ma20']
-    adx = last['adx']
-
-    if pd.isna(atr) or atr <= 0 or pd.isna(adx):
-        return False
-
-    # فیلتر قدرت روند: ADX باید بالای 22 باشد تا بازار رنج فیلتر شود
-    if adx < 22:
-        return False
-
-    trend_1h, atr_1h = get_market_trend_and_higher_atr(symbol)
-    effective_atr = atr_1h if not pd.isna(atr_1h) and atr_1h > 0 else atr
-
-    signal_type = None
-    is_high_volume = not pd.isna(vol_ma20) and volume > (vol_ma20 * 1.2)
-    ema_spread = abs(ema20 - ema50) / price > 0.001
-
-    if trend_1h == 'BULLISH' and ema20 > ema50 and ema_spread and is_high_volume and not pd.isna(rsi) and not pd.isna(rsi_slope) and 50 < rsi < 68 and rsi_slope > 0:
-        signal_type = 'LONG'
-        sl = price - (1.6 * effective_atr)
-        tp1 = price + (1.4 * effective_atr)
-        tp2 = price + (2.4 * effective_atr)
-        tp3 = price + (3.4 * effective_atr)
-    elif trend_1h == 'BEARISH' and ema20 < ema50 and ema_spread and is_high_volume and not pd.isna(rsi) and not pd.isna(rsi_slope) and 32 < rsi < 50 and rsi_slope < 0:
-        signal_type = 'SHORT'
-        sl = price + (1.6 * effective_atr)
-        tp1 = price - (1.4 * effective_atr)
-        tp2 = price - (2.4 * effective_atr)
-        tp3 = price - (3.4 * effective_atr)
-
-    if not signal_type:
-        return False
-
-    open_fee = (DEFAULT_MARGIN * LEVERAGE) * FEE_RATE
-    PAPER_BALANCE -= open_fee
-
-    pos = {
-        'symbol': symbol, 'type': signal_type, 'entry': price, 'sl': sl,
-        'tp1': tp1, 'tp2': tp2, 'tp3': tp3, 'margin': DEFAULT_MARGIN, 'status': 'ACTIVE',
-        'hit_tp1': False, 'hit_tp2': False, 'hit_tp3': False, 'hit_sl': False, 'risk_free': False,
-        'cumulative_pnl': -open_fee,
-        'msg_id': None
-    }
-    ACTIVE_POSITIONS.append(pos)
-    save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-
-    icon = "🚀" if signal_type == 'LONG' else "📉"
-    
-    msg = (
-        f"{icon} سیگنال ۳۰ دقیقه (ADX Filter + Strict Entry)\n"
-        f"──────────────────────\n"
-        f"🔹 نماد: {symbol} ({signal_type})\n"
-        f"💵 قیمت ورود: `{format_price(price)}`\n"
-        f"📊 قدرت روند (ADX): `{adx:.1f}`\n"
-        f"💰 مارجین: `{DEFAULT_MARGIN}$`\n"
-        f"🎯 TP1: `{format_price(tp1)}` | TP2: `{format_price(tp2)}` | TP3: `{format_price(tp3)}`\n"
-        f"🛑 حد ضرر: `{format_price(sl)}`\n"
-        f"──────────────────────"
-    )
-    
-    if ADMIN_CHAT_ID:
-        res = send_bale_message(ADMIN_CHAT_ID, msg, reply_markup=get_signal_keyboard(symbol, pos))
-        try:
-            if res and 'result' in res:
-                pos['msg_id'] = res['result']['message_id']
-                save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-        except: pass
-
-    return True
-
-def calculate_pnl(entry, exit_price, position_type, margin=DEFAULT_MARGIN, leverage=LEVERAGE):
-    if position_type == 'LONG':
-        price_change_pct = (exit_price - entry) / entry
-    else:
-        price_change_pct = (entry - exit_price) / entry
-    pnl_usd = margin * leverage * price_change_pct
-    return pnl_usd
-
-def close_position_completely(p, exit_price, reason="SL_HIT"):
-    global ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE
-
-    entry = p['entry']
-    position_type = p['type']
-    margin = p.get('margin', DEFAULT_MARGIN)
-
-    if "TP3" in reason or "هدف نهایی" in reason:
-        p['hit_tp3'] = True
-        p['hit_tp1'] = True
-        p['hit_tp2'] = True
-    elif "SL" in reason or "ضرر" in reason:
-        p['hit_sl'] = True
-
-    if p.get('msg_id') and ADMIN_CHAT_ID:
-        edit_message_reply_markup(ADMIN_CHAT_ID, p['msg_id'], get_signal_keyboard(p['symbol'], p))
-
-    pnl_usd = calculate_pnl(entry, exit_price, position_type, margin, LEVERAGE)
-    close_fee = (margin * LEVERAGE) * FEE_RATE
-    net_pnl = pnl_usd - close_fee
-
-    p['cumulative_pnl'] = p.get('cumulative_pnl', 0.0) + net_pnl
-    final_trade_pnl = p['cumulative_pnl']
-
-    PAPER_BALANCE += net_pnl
-    p['status'] = 'CLOSED'
-    p['exit_price'] = exit_price
-    p['pnl'] = final_trade_pnl
-
-    # ثبت یک معامله‌ی کامل در تاریخچه برای محاسبه صحیح وین‌ریت
-    TRADE_HISTORY.append({
-        'symbol': p['symbol'], 
-        'type': position_type, 
-        'pnl': final_trade_pnl,
-        'hit_tp1': p.get('hit_tp1', False),
-        'hit_tp2': p.get('hit_tp2', False),
-        'hit_tp3': p.get('hit_tp3', False)
-    })
-    if p in ACTIVE_POSITIONS:
-        ACTIVE_POSITIONS.remove(p)
-
-    save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-
-    report_text = (
-        f"📢 گزارش اتمام معامله\n"
-        f"──────────────────────\n"
-        f"🔹 نماد: {p['symbol']} ({position_type})\n"
-        f"💵 قیمت ورود: `{format_price(entry)}`\n"
-        f"🏁 وضعیت خروج: {reason}\n"
-        f"💰 سود/زیان خالص این معامله: `{final_trade_pnl:+.2f} $`\n"
-        f"💳 موجودی کل حساب: `{PAPER_BALANCE:.2f} $`\n"
-        f"──────────────────────"
-    )
-    if ADMIN_CHAT_ID:
-        send_bale_message(ADMIN_CHAT_ID, report_text, reply_to_message_id=p.get('msg_id'))
-
-def periodic_auto_scanner():
-    symbols = [
-        "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", 
-        "ADAUSDT", "AVAXUSDT", "DOGEUSDT", "DOTUSDT", "MATICUSDT",
-        "LINKUSDT", "LTCUSDT", "NEARUSDT", "ATOMUSDT", "UNIUSDT",
-        "APTUSDT", "FTMUSDT", "ARBUSDT", "OPUSDT", "SUIUSDT",
-        "RENDERUSDT", "FETUSDT", "INJUSDT", "PEPEUSDT", "TIAUSDT", 
-        "SEIUSDT", "SHIBUSDT", "DOGSUSDT"
-    ]
-    while True:
-        try:
-            for sym in symbols:
-                if len(ACTIVE_POSITIONS) >= MAX_ACTIVE_POSITIONS:
+        if can_open:
+            for symbol in SYMBOLS:
+                if symbol in existing_symbols:
+                    continue
+                signal = compute_adx_signal(symbol)
+                if signal:
+                    signal["margin"] = margin_to_use
+                    signal["tp1_hit"] = False
+                    signal["tp2_hit"] = False
+                    signal["tp3_hit"] = False
+                    with STATE_LOCK:
+                        if len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS:
+                            ACTIVE_POSITIONS.append(signal)
+                            save_database()
                     break
-                analyze_and_open_position(sym)
-                time.sleep(1)
-            time.sleep(120)
-        except Exception as e:
-            time.sleep(30)
 
-def automated_price_monitor():
+        LAST_SCAN_AT = utc_now_str()
+        LAST_ERROR = None
+    except Exception as exc:
+        LAST_ERROR = str(exc)
+        logger.error("خطا در حلقه اسکن: %s", exc)
+
+
+def background_scanner_loop() -> None:
     while True:
-        try:
-            time.sleep(5)
-            if not ACTIVE_POSITIONS: continue
-            for p in list(ACTIVE_POSITIONS):
-                try:
-                    curr = fetch_current_price(p['symbol'])
-                    if not curr: continue
-                    entry = p['entry']
-                    p_type = p['type']
-                    margin = p.get('margin', DEFAULT_MARGIN)
+        evaluate_positions_and_scan()
+        time.sleep(SCAN_INTERVAL_SEC)
 
-                    if 'hit_tp1' not in p: p['hit_tp1'] = False
-                    if 'hit_tp2' not in p: p['hit_tp2'] = False
-                    if 'hit_tp3' not in p: p['hit_tp3'] = False
-                    if 'hit_sl' not in p: p['hit_sl'] = False
-                    if 'cumulative_pnl' not in p: p['cumulative_pnl'] = 0.0
 
-                    if p_type == 'LONG':
-                        if curr >= p['tp3'] and not p.get('hit_tp3', False):
-                            p['hit_tp3'] = True
-                            p['hit_tp2'] = True
-                            p['hit_tp1'] = True
-                            close_position_completely(p, curr, reason="هدف نهایی TP3 (تسویه کامل)")
-                            continue
-                        elif curr >= p['tp2'] and not p.get('hit_tp2', False):
-                            p['hit_tp2'] = True
-                            p['hit_tp1'] = True
-                            p['sl'] = p['tp1']
-                            pnl_part = calculate_pnl(entry, p['tp2'], p_type, margin, LEVERAGE) * 0.4
-                            fee_part = (margin * LEVERAGE * 0.4) * FEE_RATE
-                            net_part = pnl_part - fee_part
-                            p['cumulative_pnl'] += net_part
-                            PAPER_BALANCE += net_part
-                            save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-                            if ADMIN_CHAT_ID: send_bale_message(ADMIN_CHAT_ID, f"🎯 TP2 برای {p['symbol']} لمس شد! ۴۰٪ حجم بسته شد و SL به TP1 منتقل شد.", reply_to_message_id=p.get('msg_id'))
-                        elif curr >= p['tp1'] and not p.get('hit_tp1', False):
-                            p['hit_tp1'] = True
-                            p['sl'] = entry + (entry * 0.0005)
-                            p['risk_free'] = True
-                            pnl_part = calculate_pnl(entry, p['tp1'], p_type, margin, LEVERAGE) * 0.3
-                            fee_part = (margin * LEVERAGE * 0.3) * FEE_RATE
-                            net_part = pnl_part - fee_part
-                            p['cumulative_pnl'] += net_part
-                            PAPER_BALANCE += net_part
-                            save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-                            if ADMIN_CHAT_ID: send_bale_message(ADMIN_CHAT_ID, f"🎯 TP1 لمس شد (کارمزد پوشش داده شد + ۳۰٪ حجم نقد شد). SL ریسک‌فری شد.", reply_to_message_id=p.get('msg_id'))
-                    else: # SHORT
-                        if curr <= p['tp3'] and not p.get('hit_tp3', False):
-                            p['hit_tp3'] = True
-                            p['hit_tp2'] = True
-                            p['hit_tp1'] = True
-                            close_position_completely(p, curr, reason="هدف نهایی TP3 (تسویه کامل)")
-                            continue
-                        elif curr <= p['tp2'] and not p.get('hit_tp2', False):
-                            p['hit_tp2'] = True
-                            p['hit_tp1'] = True
-                            p['sl'] = p['tp1']
-                            pnl_part = calculate_pnl(entry, p['tp2'], p_type, margin, LEVERAGE) * 0.4
-                            fee_part = (margin * LEVERAGE * 0.4) * FEE_RATE
-                            net_part = pnl_part - fee_part
-                            p['cumulative_pnl'] += net_part
-                            PAPER_BALANCE += net_part
-                            save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-                            if ADMIN_CHAT_ID: send_bale_message(ADMIN_CHAT_ID, f"🎯 TP2 برای {p['symbol']} لمس شد! ۴۰٪ حجم بسته شد و SL به TP1 منتقل شد.", reply_to_message_id=p.get('msg_id'))
-                        elif curr <= p['tp1'] and not p.get('hit_tp1', False):
-                            p['hit_tp1'] = True
-                            p['sl'] = entry - (entry * 0.0005)
-                            p['risk_free'] = True
-                            pnl_part = calculate_pnl(entry, p['tp1'], p_type, margin, LEVERAGE) * 0.3
-                            fee_part = (margin * LEVERAGE * 0.3) * FEE_RATE
-                            net_part = pnl_part - fee_part
-                            p['cumulative_pnl'] += net_part
-                            PAPER_BALANCE += net_part
-                            save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
-                            if ADMIN_CHAT_ID: send_bale_message(ADMIN_CHAT_ID, f"🎯 TP1 لمس شد (کارمزد پوشش داده شد + ۳۰٪ حجم نقد شد). SL ریسک‌فری شد.", reply_to_message_id=p.get('msg_id'))
+# ==========================================
+# پردازش آپدیت‌های بله (بدون نیاز به /start)
+# ==========================================
+def handle_bale_update(update: Dict[str, Any]) -> None:
+    global ADMIN_CHAT_ID
 
-                    hit_sl = (p_type == 'LONG' and curr <= p['sl']) or (p_type == 'SHORT' and curr >= p['sl'])
-                    if hit_sl:
-                        p['hit_sl'] = True
-                        close_position_completely(p, p['sl'], reason="خروج با حد ضرر محافظت‌شده (SL)")
-                        continue
-                except Exception as inner_ex:
-                    pass
-        except Exception as e:
-            time.sleep(5)
+    if "callback_query" in update:
+        cq = update["callback_query"]
+        cq_id = cq.get("id", "")
+        data = cq.get("data", "")
+        msg = cq.get("message", {})
+        chat_id = msg.get("chat", {}).get("id")
+        if not chat_id:
+            return
 
-def start_telegram_bot():
-    global ADMIN_CHAT_ID, ACTIVE_POSITIONS, TRADE_HISTORY, PAPER_BALANCE
-    offset = 0
-    while True:
-        try:
-            url = f"{BASE_URL}/getUpdates?offset={offset}&timeout=20"
-            response = requests.get(url, timeout=25, verify=False)
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('ok'):
-                    for update in data['result']:
-                        offset = update['update_id'] + 1
+        with STATE_LOCK:
+            ADMIN_CHAT_ID = chat_id
+            save_database()
 
-                        if 'callback_query' in update:
-                            cq = update['callback_query']
-                            chat_id = cq['message']['chat']['id']
-                            message_id = cq['message']['message_id']
-                            data_action = cq['data']
-                            answer_callback_query(cq['id'], "انجام شد ✓")
+        if data == "cmd_report":
+            answer_callback_query(cq_id, "در حال ارسال گزارش...")
+            send_bale_message(chat_id, build_report_text())
+        elif data == "cmd_positions":
+            answer_callback_query(cq_id)
+            send_bale_message(chat_id, build_positions_text())
+        elif data == "cmd_winrate":
+            with STATE_LOCK:
+                total = len(TRADE_HISTORY)
+                wins = sum(1 for t in TRADE_HISTORY if float(t.get("pnl", 0.0)) > 0)
+                wr = (wins / total * 100.0) if total > 0 else 0.0
+            answer_callback_query(cq_id)
+            send_bale_message(chat_id, f"📈 وین‌ریت فعلی: {wr:.1f}% ({wins}/{total})")
+        elif data == "cmd_refresh":
+            evaluate_positions_and_scan()
+            answer_callback_query(cq_id, "بروز شد")
+            send_bale_message(chat_id, build_report_text())
+        elif data == "cmd_reset":
+            reset_all_data(preserve_admin=True)
+            answer_callback_query(cq_id, "آمار صفر شد")
+            send_bale_message(
+                chat_id,
+                f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
+            )
+        return
 
-                            if data_action == 'active_positions':
-                                if not ACTIVE_POSITIONS:
-                                    send_bale_message(chat_id, "📈 در حال حاضر هیچ پوزیشن فعالی وجود ندارد.")
-                                else:
-                                    txt = "📈 پوزیشن‌های فعال دمو:\n"
-                                    for p in ACTIVE_POSITIONS:
-                                        txt += f"- {p['symbol']} ({p['type']}) | ورود: `{format_price(p['entry'])}` | مارجین: {p.get('margin', DEFAULT_MARGIN)}$\n"
-                                    send_bale_message(chat_id, txt)
-                            elif data_action == 'stats':
-                                total_trades = len(TRADE_HISTORY)
-                                wins = len([t for t in TRADE_HISTORY if t.get('pnl', 0.0) > 0])
-                                losses = len([t for t in TRADE_HISTORY if t.get('pnl', 0.0) <= 0])
-                                win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
-                                total_pnl = PAPER_BALANCE - INITIAL_BALANCE
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        return
+    chat_id = msg.get("chat", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    if not chat_id:
+        return
 
-                                tp1_count = len([t for t in TRADE_HISTORY if t.get('hit_tp1', False)])
-                                tp2_count = len([t for t in TRADE_HISTORY if t.get('hit_tp2', False)])
-                                tp3_count = len([t for t in TRADE_HISTORY if t.get('hit_tp3', False)])
+    with STATE_LOCK:
+        if ADMIN_CHAT_ID != chat_id:
+            ADMIN_CHAT_ID = chat_id
+            save_database()
 
-                                stats_txt = (
-                                    f"📊 گزارش جامع حساب دمو (ADX Filter + Real WinRate):\n"
-                                    f"──────────────────────\n"
-                                    f"💳 موجودی کل حساب: {PAPER_BALANCE:.2f} $\n"
-                                    f"🎯 کل معاملات بسته شده: {total_trades}\n"
-                                    f"✅ موفق: {wins} | ❌ ناموفق: {losses}\n"
-                                    f"📈 **درصد وین‌ریت واقعی:** {win_rate:.1f}%\n"
-                                    f"💰 **سود/زیان خالص کل:** {total_pnl:+.2f} $\n\n"
-                                    f"📌 **آمار تفکیکی اهداف:**\n"
-                                    f"• تعداد برخورد به TP1: `{tp1_count}` بار\n"
-                                    f"• تعداد برخورد به TP2: `{tp2_count}` بار\n"
-                                    f"• تعداد برخورد به TP3: `{tp3_count}` بار\n"
-                                    f"──────────────────────"
-                                )
-                                send_bale_message(chat_id, stats_txt)
-                            elif data_action == 'bot_status':
-                                status_msg = (
-                                    f"⚙ وضعیت سیستم ربات:\n"
-                                    f"• تایم‌فریم: ۳۰ دقیقه + فیلتر قدرت روند ADX 🚀\n"
-                                    f"• مارجین پایه هر معامله: {DEFAULT_MARGIN} $\n"
-                                    f"• فیلتر آخر هفته: فعال ✅\n"
-                                )
-                                send_bale_message(chat_id, status_msg)
-                            elif data_action == 'test_signal':
-                                test_sym = "BTCUSDT"
-                                test_price = fetch_current_price(test_sym) or 60000.0
-                                test_msg = (
-                                    f"🚀 **تست سیگنال (فیلتر ADX)**\n"
-                                    f"──────────────────────\n"
-                                    f"🔹 نماد: {test_sym} (LONG)\n"
-                                    f"💵 قیمت ورود: `{format_price(test_price)}`\n"
-                                    f"──────────────────────"
-                                )
-                                send_bale_message(chat_id, test_msg, reply_markup=get_signal_keyboard(test_sym))
-                            elif data_action == 'reset_stats':
-                                ACTIVE_POSITIONS = []
-                                TRADE_HISTORY = []
-                                PAPER_BALANCE = INITIAL_BALANCE
-                                save_database([], [], ADMIN_CHAT_ID, PAPER_BALANCE)
-                                send_bale_message(chat_id, f"🔄 حساب دمو ریست شد و موجودی به {INITIAL_BALANCE} دلار برگشت.")
+    cmd = text.lower()
+    if cmd in ("/start", "شروع", "منو"):
+        send_bale_message(chat_id, build_report_text())
+    elif cmd in ("/report", "/stats", "گزارش", "آمار"):
+        send_bale_message(chat_id, build_report_text())
+    elif cmd in ("/positions", "پوزیشن", "پوزیشن‌ها"):
+        send_bale_message(chat_id, build_positions_text())
+    elif cmd in ("/reset", "ریست", "صفر"):
+        reset_all_data(preserve_admin=True)
+        send_bale_message(
+            chat_id,
+            f"♻️ تمام آمار و پوزیشن‌ها صفر و ریست شدند.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
+        )
+    else:
+        send_bale_message(chat_id, "از کلیدهای شیشه‌ای زیر استفاده کنید:")
 
-                        elif 'message' in update:
-                            msg = update['message']
-                            if 'text' in msg:
-                                chat_id = msg['chat']['id']
-                                text = msg['text'].strip()
 
-                                if ADMIN_CHAT_ID is None:
-                                    ADMIN_CHAT_ID = chat_id
-                                    save_database(ACTIVE_POSITIONS, TRADE_HISTORY, ADMIN_CHAT_ID, PAPER_BALANCE)
+# ==========================================
+# سرور Flask برای Render
+# ==========================================
+app = Flask(__name__)
 
-                                if text == '/start':
-                                    menu = get_main_menu_keyboard()
-                                    send_bale_message(chat_id, "🤖 ربات با فیلتر قدرت روند (ADX) و گزارش‌گیری واقعی فعال شد.\nلطفاً از منوی زیر استفاده کنید:", reply_markup=menu)
-        except Exception as e:
-            time.sleep(3)
 
-if __name__ == '__main__':
-    threading.Thread(target=automated_price_monitor, daemon=True).start()
-    threading.Thread(target=periodic_auto_scanner, daemon=True).start()
-    threading.Thread(target=start_telegram_bot, daemon=True).start()
+@app.get("/")
+def health():
+    return jsonify({
+        "status": "ok",
+        "balance": PAPER_BALANCE,
+        "closed_trades": len(TRADE_HISTORY),
+        "open_positions": len(ACTIVE_POSITIONS),
+        "last_scan_at": LAST_SCAN_AT,
+        "last_error": LAST_ERROR,
+    })
 
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host='0.0.0.0', port=port, debug=False)
+
+@app.post("/webhook")
+def webhook():
+    update = request.get_json(silent=True) or {}
+    handle_bale_update(update)
+    return jsonify({"ok": True})
+
+
+@app.post("/admin/reset")
+def admin_reset():
+    reset_all_data(preserve_admin=True)
+    if ADMIN_CHAT_ID:
+        send_bale_message(
+            ADMIN_CHAT_ID,
+            f"♻️ ریست کامل از طریق API انجام شد.\n💳 موجودی جدید: {INITIAL_BALANCE:.2f} $",
+        )
+    return jsonify({"ok": True, "balance": PAPER_BALANCE})
+
+
+# راه‌اندازی اولیه
+load_database()
+PUBLIC_RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+if PUBLIC_RENDER_URL:
+    set_bale_webhook(PUBLIC_RENDER_URL)
+
+SCANNER_THREAD = threading.Thread(target=background_scanner_loop, daemon=True)
+SCANNER_THREAD.start()
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
