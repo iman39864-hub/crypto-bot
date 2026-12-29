@@ -220,9 +220,9 @@ def build_report_text() -> str:
         f"🎯 <b>معاملات بسته:</b> {total}  (✅ {wins} | ❌ {losses})\n"
         f"📂 <b>پوزیشن باز:</b> {active_count} / {MAX_OPEN_POSITIONS}\n\n"
         f"📈 <b>وین‌ریت:</b> {winrate:.1f}%\n"
-        f"<code>[{progress_bar(winrate)}]</code>\n\n"
+        f"[{progress_bar(winrate)}]\n\n"
         f"🏁 <b>مسیر ۱۰۰ معامله:</b> {min(total, 100)}/100\n"
-        f"<code>[{progress_bar(milestone_pct)}]</code>\n\n"
+        f"[{progress_bar(milestone_pct)}]\n\n"
         "🎯 <b>برخورد اهداف:</b>\n"
         f"  ▫️ TP1: <b>{tp1_hits}</b>   ▫️ TP2: <b>{tp2_hits}</b>   ▫️ TP3: <b>{tp3_hits}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -490,7 +490,7 @@ def execute_command(chat_id: int, command_key: str) -> None:
             wr = (wins / total * 100.0) if total > 0 else 0.0
         send_bale_message(
             chat_id,
-            f"📈 <b>وین‌ریت واقعی</b>\n<code>[{progress_bar(wr)}]</code> <b>{wr:.1f}%</b> ({wins}/{total})",
+            f"📈 <b>وین‌ریت واقعی</b>\n[{progress_bar(wr)}] <b>{wr:.1f}%</b> ({wins}/{total})",
         )
     elif command_key == "refresh":
         evaluate_positions_and_scan()
