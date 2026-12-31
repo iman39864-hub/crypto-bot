@@ -25,7 +25,8 @@ BASE_URL = f"{BALE_API_BASE}/bot{BALE_BOT_TOKEN}"
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "100.0"))
 DB_FILE = os.getenv("DB_FILE", "positions_db.json")
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "60"))
-MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
+MIN_MARGIN_PER_TRADE = float(os.getenv("MIN_MARGIN_PER_TRADE", "10.0"))
+MARGIN_RATIO = float(os.getenv("MARGIN_RATIO", "0.25"))
 LEVERAGE = int(os.getenv("LEVERAGE", "10"))
 ADX_THRESHOLD = float(os.getenv("ADX_THRESHOLD", "25.0"))
 RESET_ON_BOOT = os.getenv("RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
@@ -124,6 +125,11 @@ def load_database() -> None:
         reset_all_data(preserve_admin=True)
 
 
+def get_free_balance_unlocked() -> float:
+    used_margin = sum(float(p.get("margin", 0.0)) for p in ACTIVE_POSITIONS)
+    return max(0.0, PAPER_BALANCE - used_margin)
+
+
 # ==========================================
 # منوی ۴ گزینه‌ای ثابت پایین صفحه و ارتباط با بله
 # ==========================================
@@ -218,6 +224,7 @@ def build_report_text() -> str:
         tp2_hits = sum(1 for t in TRADE_HISTORY if t.get("tp2_hit"))
         tp3_hits = sum(1 for t in TRADE_HISTORY if t.get("tp3_hit"))
         balance = PAPER_BALANCE
+        free_balance = get_free_balance_unlocked()
         active_count = len(ACTIVE_POSITIONS)
         milestone_pct = (total / 100.0) * 100.0
 
@@ -226,10 +233,11 @@ def build_report_text() -> str:
     return (
         "✨ <b>داشبورد حساب دمو | ADX Filter</b> ✨\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💳 <b>موجودی:</b> {balance:.2f} $  ({sign}{roi_pct:.1f}%)\n"
+        f"💳 <b>موجودی کل:</b> {balance:.2f} $  ({sign}{roi_pct:.1f}%)\n"
+        f"🔓 <b>موجودی آزاد:</b> {free_balance:.2f} $\n"
         f"{pnl_icon} <b>سود/زیان خالص:</b> {sign}{net_pnl:.2f} $\n"
         f"🎯 <b>معاملات بسته:</b> {total}  (✅ {wins} | ❌ {losses})\n"
-        f"📂 <b>پوزیشن باز:</b> {active_count} / {MAX_OPEN_POSITIONS}\n\n"
+        f"📂 <b>پوزیشن باز:</b> {active_count} (بدون سقف ثابت)\n\n"
         f"📈 <b>وین‌ریت:</b> {winrate:.1f}%\n"
         f"[{progress_bar(winrate)}]\n\n"
         f"🏁 <b>مسیر ۱۰۰ معامله:</b> {min(total, 100)}/100\n"
@@ -249,7 +257,7 @@ def build_positions_text() -> str:
                 "فعلاً معاملهٔ بازی ثبت نشده؛ اسکنر منتظر سیگنال ADX ≥ "
                 f"{ADX_THRESHOLD:.0f} است."
             )
-        lines = [f"📂 <b>پوزیشن‌های فعال ({len(ACTIVE_POSITIONS)}/{MAX_OPEN_POSITIONS})</b>", "────────────────────"]
+        lines = [f"📂 <b>پوزیشن‌های فعال ({len(ACTIVE_POSITIONS)})</b>", "────────────────────"]
         for p in ACTIVE_POSITIONS:
             side_icon = "🟢 LONG" if p.get("side") == "LONG" else "🔴 SHORT"
             tp_marks = (
@@ -421,9 +429,10 @@ def evaluate_positions_and_scan() -> None:
                 closed_notices.append(f"{icon} بسته شد: <b>{pos['symbol']}</b> ({side}) | {sign}{pnl_usd:.2f} $")
 
         with STATE_LOCK:
-            can_open = len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS and PAPER_BALANCE >= 10.0
+            free_balance = get_free_balance_unlocked()
             existing_symbols = {p["symbol"] for p in ACTIVE_POSITIONS}
-            margin_to_use = round(PAPER_BALANCE * 0.25, 2)
+            margin_to_use = round(min(free_balance, max(MIN_MARGIN_PER_TRADE, PAPER_BALANCE * MARGIN_RATIO)), 2)
+            can_open = free_balance >= MIN_MARGIN_PER_TRADE and margin_to_use >= MIN_MARGIN_PER_TRADE
 
         if can_open:
             for symbol in SYMBOLS:
@@ -436,11 +445,19 @@ def evaluate_positions_and_scan() -> None:
                         first_fetch_err = f"{symbol}: {fetch_err}"
                     continue
                 if signal:
-                    signal.update({"margin": margin_to_use, "tp1_hit": False, "tp2_hit": False, "tp3_hit": False})
                     with STATE_LOCK:
-                        if len(ACTIVE_POSITIONS) < MAX_OPEN_POSITIONS:
-                            ACTIVE_POSITIONS.append(signal)
-                            save_database_unlocked()
+                        free_now = get_free_balance_unlocked()
+                        actual_margin = round(min(free_now, margin_to_use), 2)
+                        if actual_margin < MIN_MARGIN_PER_TRADE:
+                            break
+                        signal.update({
+                            "margin": actual_margin,
+                            "tp1_hit": False,
+                            "tp2_hit": False,
+                            "tp3_hit": False,
+                        })
+                        ACTIVE_POSITIONS.append(signal)
+                        save_database_unlocked()
                     opened_signals.append(dict(signal))
                     break
 
@@ -533,9 +550,12 @@ app = Flask(__name__)
 
 @app.get("/")
 def health():
+    with STATE_LOCK:
+        free_bal = get_free_balance_unlocked()
     return jsonify({
         "status": "ok",
         "balance": PAPER_BALANCE,
+        "free_balance": free_bal,
         "closed_trades": len(TRADE_HISTORY),
         "open_positions": len(ACTIVE_POSITIONS),
         "scan_cycles": SCAN_CYCLES,
